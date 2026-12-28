@@ -24,13 +24,16 @@ use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh_metrics::Registry;
 use iroh_relay::server::{
     self as relay, AcmeConfig, CertConfig, QuicConfig, RelayConfig, RelayService, Server,
     ServerConfig, TlsConfig,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
+
+const MAX_API_CONNS: usize = 1024;
+const API_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::{
     access::{Entitlements, Gate, Rules, ids, parse_banned},
@@ -188,6 +191,7 @@ impl Relay {
                 max_sessions: config.masque.max_sessions,
                 idle_timeout: Duration::from_secs(config.masque.idle_timeout_secs),
                 keep_alive: Duration::from_secs(config.masque.keep_alive_secs),
+                limits: config.limits,
             };
             Some(MasqueRelay::spawn(tls_cfg, gate.clone(), settings)?)
         } else {
@@ -444,14 +448,20 @@ async fn spawn_api_listener(
         .await
         .with_context(|| format!("binding v3 HTTP API on {bind}"))?;
     let local_addr = listener.local_addr().context("reading API local address")?;
+    let permits = Arc::new(Semaphore::new(MAX_API_CONNS));
     tasks.push(Task(tokio::spawn(async move {
         loop {
             let Ok((stream, peer_addr)) = listener.accept().await else {
                 break;
             };
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let rz = rendezvous.clone();
             let dir = directory.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let peer_ip = peer_addr.ip();
                 let service = service_fn(move |req: Request<Incoming>| {
                     let rz = rz.clone();
@@ -474,6 +484,8 @@ async fn spawn_api_listener(
                     }
                 });
                 let _ = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(API_HEADER_READ_TIMEOUT)
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             });
@@ -643,15 +655,12 @@ fn apply(
     if rules == gate.rules() {
         return Ok(0);
     }
-    let banned_keys: Vec<_> = rules.banned.keys().copied().collect();
     let out = gate.set_rules(rules);
     for id in &out {
         service.clients().disconnect(*id, None);
     }
     if let Some(masque) = masque {
-        for id in banned_keys {
-            masque.disconnect_peer(&id);
-        }
+        masque.disconnect_revoked(gate);
     }
     if !out.is_empty() {
         tracing::info!(
@@ -684,6 +693,9 @@ async fn reload_loop(
                 Ok(config) if config.limits != limits => {
                     limits = config.limits;
                     service.set_client_rate_limit(limits.rate_limit());
+                    if let Some(masque) = &masque {
+                        masque.set_rate_limit(limits);
+                    }
                     tracing::info!(
                         "rate limit now {} B/s, burst {} B",
                         limits.bytes_per_second,

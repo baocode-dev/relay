@@ -8,11 +8,16 @@
 //!   in Prometheus metrics.
 //! - `GET` performs atomic burn-on-read removal so each envelope is delivered
 //!   at most once.
+//! - IPv6 addresses are aggregated by `/64` prefix for rate limiting.
+//! - Per-IP sliding-window checks run before reading HTTP request bodies, and
+//!   body reads are bounded by a timeout (`408 Request Timeout`).
+//! - Long-poll waiters are globally bounded and cleaned up via RAII `Drop`
+//!   guards across hit, timeout, and client cancellation paths.
 
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -38,6 +43,11 @@ pub const DEFAULT_RATE_LIMIT_PER_IP_PER_MIN: usize = 60;
 pub const DEFAULT_SLOT_ABUSE_THRESHOLD: u32 = 3;
 /// Default cooldown duration after hitting the slot abuse threshold.
 pub const DEFAULT_SLOT_COOLDOWN_SECS: u64 = 60;
+/// Default hard cap on concurrent long-poll waiters.
+pub const DEFAULT_MAX_WAITERS: usize = 4096;
+
+/// Maximum time allowed to finish reading a `PUT` request body.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum tracked IP buckets to keep limiter memory strictly bounded.
 const MAX_RATE_LIMIT_IPS: usize = 100_000;
@@ -45,6 +55,33 @@ const MAX_RATE_LIMIT_IPS: usize = 100_000;
 const MAX_ABUSE_ENTRIES: usize = 50_000;
 /// Sliding window duration for per-IP rate limiting.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Rate-limiting identity key: exact IPv4 address or IPv6 `/64` prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RateKey([u8; 8], u8);
+
+impl RateKey {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::from_v4(v4),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return Self::from_v4(mapped);
+                }
+                let octets = v6.octets();
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&octets[..8]);
+                Self(prefix, 6)
+            }
+        }
+    }
+
+    fn from_v4(v4: Ipv4Addr) -> Self {
+        let mut buf = [0u8; 8];
+        buf[..4].copy_from_slice(&v4.octets());
+        Self(buf, 4)
+    }
+}
 
 /// Parsed 128-bit slot identifier. Custom `Debug` redacts contents.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +128,9 @@ pub struct RendezvousPolicy {
     pub rate_limit_per_ip_per_min: usize,
     pub slot_abuse_threshold: u32,
     pub slot_cooldown: Duration,
+    pub max_waiters: usize,
+    pub max_rate_limit_ips: usize,
+    pub max_abuse_entries: usize,
 }
 
 impl Default for RendezvousPolicy {
@@ -103,6 +143,9 @@ impl Default for RendezvousPolicy {
             rate_limit_per_ip_per_min: DEFAULT_RATE_LIMIT_PER_IP_PER_MIN,
             slot_abuse_threshold: DEFAULT_SLOT_ABUSE_THRESHOLD,
             slot_cooldown: Duration::from_secs(DEFAULT_SLOT_COOLDOWN_SECS),
+            max_waiters: DEFAULT_MAX_WAITERS,
+            max_rate_limit_ips: MAX_RATE_LIMIT_IPS,
+            max_abuse_entries: MAX_ABUSE_ENTRIES,
         }
     }
 }
@@ -149,6 +192,7 @@ pub enum GetOutcome {
     Hit(Bytes),
     Miss,
     RateLimited,
+    Busy,
 }
 
 /// Result of attempting to delete a ciphertext envelope.
@@ -172,28 +216,57 @@ impl fmt::Debug for SlotEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct AbuseState {
     consecutive_errors: u32,
     cooldown_until: Option<Instant>,
-    last_seen: InstantWrapper,
+    last_seen: Instant,
 }
 
-#[derive(Debug)]
-struct InstantWrapper(Instant);
-
-impl Default for InstantWrapper {
-    fn default() -> Self {
-        Self(Instant::now())
+impl AbuseState {
+    fn new(now: Instant) -> Self {
+        Self {
+            consecutive_errors: 0,
+            cooldown_until: None,
+            last_seen: now,
+        }
     }
+}
+
+struct WaiterEntry {
+    notify: Arc<Notify>,
+    count: usize,
 }
 
 #[derive(Default)]
 struct State {
     slots: HashMap<SlotId, SlotEntry>,
-    waiters: HashMap<SlotId, Arc<Notify>>,
-    ip_windows: HashMap<IpAddr, VecDeque<Instant>>,
+    waiters: HashMap<SlotId, WaiterEntry>,
+    active_waiters: usize,
+    ip_windows: HashMap<RateKey, VecDeque<Instant>>,
     slot_abuse: HashMap<SlotId, AbuseState>,
+}
+
+/// RAII guard that releases a long-poll waiter slot on hit, timeout, or drop.
+struct WaiterGuard {
+    state: Arc<Mutex<State>>,
+    slot: SlotId,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_waiters = state.active_waiters.saturating_sub(1);
+        let remove = if let Some(entry) = state.waiters.get_mut(&self.slot) {
+            entry.count = entry.count.saturating_sub(1);
+            entry.count == 0
+        } else {
+            false
+        };
+        if remove {
+            state.waiters.remove(&self.slot);
+        }
+    }
 }
 
 /// Thread-safe, RAM-only rendezvous mailbox store.
@@ -238,6 +311,14 @@ impl RendezvousStore {
             .len()
     }
 
+    /// Number of active long-poll waiters currently registered.
+    pub fn active_waiters(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_waiters
+    }
+
     /// Removes expired slots, stale rate-limit windows, and expired cooldowns.
     /// Returns the number of expired slots removed.
     pub fn sweep_expired(&self) -> usize {
@@ -256,12 +337,12 @@ impl RendezvousStore {
             self.metrics.expired.inc_by(expired as u64);
         }
 
-        // Drop idle waiter notifies that no task references anymore.
-        state
-            .waiters
-            .retain(|_, notify| Arc::strong_count(notify) > 1);
+        Self::prune_ip_windows_locked(state, now);
+        self.prune_slot_abuse_locked(state, now);
+        expired
+    }
 
-        // Prune expired IP sliding-window timestamps.
+    fn prune_ip_windows_locked(state: &mut State, now: Instant) {
         let cutoff = now.checked_sub(RATE_WINDOW);
         state.ip_windows.retain(|_, q| {
             if let Some(cutoff) = cutoff {
@@ -275,20 +356,50 @@ impl RendezvousStore {
             }
             !q.is_empty()
         });
+    }
 
-        // Prune expired slot abuse entries.
+    fn prune_slot_abuse_locked(&self, state: &mut State, now: Instant) {
         let stale_cutoff = now.checked_sub(self.policy.ttl.max(self.policy.slot_cooldown));
         state.slot_abuse.retain(|_, abuse| {
             if let Some(until) = abuse.cooldown_until {
                 until > now
             } else if let Some(cutoff) = stale_cutoff {
-                abuse.last_seen.0 > cutoff
+                abuse.last_seen > cutoff
             } else {
                 true
             }
         });
+    }
 
-        expired
+    /// Evicts a small batch of non-cooled-down, oldest-seen abuse entries when
+    /// the table reaches capacity. Active cooldown entries are never evicted.
+    fn evict_stale_abuse_batch_locked(&self, state: &mut State, now: Instant) -> bool {
+        self.prune_slot_abuse_locked(state, now);
+        if state.slot_abuse.len() < self.policy.max_abuse_entries {
+            return true;
+        }
+        // Only evict entries that are NOT actively cooled down (oldest first).
+        let mut candidates: Vec<(SlotId, Instant)> = state
+            .slot_abuse
+            .iter()
+            .filter(|(_, a)| a.cooldown_until.is_none_or(|u| u <= now))
+            .map(|(k, a)| (*k, a.last_seen))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_by_key(|(_, ts)| *ts);
+        let to_drop = candidates.len().min(64).max(
+            state
+                .slot_abuse
+                .len()
+                .saturating_sub(self.policy.max_abuse_entries)
+                + 1,
+        );
+        for (slot, _) in candidates.into_iter().take(to_drop) {
+            state.slot_abuse.remove(&slot);
+        }
+        state.slot_abuse.len() < self.policy.max_abuse_entries
     }
 
     fn check_ip_rate_locked(&self, state: &mut State, ip: IpAddr, now: Instant) -> bool {
@@ -296,26 +407,17 @@ impl RendezvousStore {
         if limit == 0 {
             return false;
         }
-        if !state.ip_windows.contains_key(&ip) && state.ip_windows.len() >= MAX_RATE_LIMIT_IPS {
-            // Best-effort sweep before failing closed on table exhaustion.
-            let cutoff = now.checked_sub(RATE_WINDOW);
-            state.ip_windows.retain(|_, q| {
-                if let Some(cutoff) = cutoff {
-                    while let Some(&front) = q.front() {
-                        if front <= cutoff {
-                            q.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                !q.is_empty()
-            });
-            if state.ip_windows.len() >= MAX_RATE_LIMIT_IPS {
+        let key = RateKey::from_ip(ip);
+        if !state.ip_windows.contains_key(&key)
+            && state.ip_windows.len() >= self.policy.max_rate_limit_ips
+        {
+            Self::prune_ip_windows_locked(state, now);
+            if state.ip_windows.len() >= self.policy.max_rate_limit_ips {
+                // Fail-closed: refuse new IPs when the limiter table is saturated.
                 return false;
             }
         }
-        let window = state.ip_windows.entry(ip).or_default();
+        let window = state.ip_windows.entry(key).or_default();
         if let Some(cutoff) = now.checked_sub(RATE_WINDOW) {
             while let Some(&front) = window.front() {
                 if front <= cutoff {
@@ -332,6 +434,17 @@ impl RendezvousStore {
         true
     }
 
+    fn check_ip_rate(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.check_ip_rate_locked(&mut state, ip, now) {
+            true
+        } else {
+            self.metrics.rate_limited.inc();
+            false
+        }
+    }
+
     fn is_slot_cooled_down_locked(state: &State, slot: SlotId, now: Instant) -> bool {
         state
             .slot_abuse
@@ -341,28 +454,24 @@ impl RendezvousStore {
     }
 
     /// Records a slot error/abuse event. Returns `true` if the threshold was
-    /// reached and the slot was placed in cooldown (and burned if present).
+    /// reached (slot burned and cooled down) OR if the abuse table is saturated
+    /// (fail-closed).
     fn record_slot_error_locked(&self, state: &mut State, slot: SlotId, now: Instant) -> bool {
         if self.policy.slot_abuse_threshold == 0 {
             return false;
         }
-        if !state.slot_abuse.contains_key(&slot) && state.slot_abuse.len() >= MAX_ABUSE_ENTRIES {
-            let stale_cutoff = now.checked_sub(self.policy.ttl.max(self.policy.slot_cooldown));
-            state.slot_abuse.retain(|_, abuse| {
-                if let Some(until) = abuse.cooldown_until {
-                    until > now
-                } else if let Some(cutoff) = stale_cutoff {
-                    abuse.last_seen.0 > cutoff
-                } else {
-                    true
-                }
-            });
-            if state.slot_abuse.len() >= MAX_ABUSE_ENTRIES {
-                return false;
-            }
+        if !state.slot_abuse.contains_key(&slot)
+            && state.slot_abuse.len() >= self.policy.max_abuse_entries
+            && !self.evict_stale_abuse_batch_locked(state, now)
+        {
+            // Fail-closed: do not silently disable 3-error protection.
+            return true;
         }
-        let entry = state.slot_abuse.entry(slot).or_default();
-        entry.last_seen = InstantWrapper(now);
+        let entry = state
+            .slot_abuse
+            .entry(slot)
+            .or_insert_with(|| AbuseState::new(now));
+        entry.last_seen = now;
         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
         if entry.consecutive_errors >= self.policy.slot_abuse_threshold {
             entry.consecutive_errors = 0;
@@ -381,14 +490,20 @@ impl RendezvousStore {
         if payload.len() > self.policy.max_payload_bytes {
             return PutOutcome::PayloadTooLarge;
         }
+        if !self.check_ip_rate(ip) {
+            return PutOutcome::RateLimited;
+        }
+        self.put_after_rate_check(slot, payload)
+    }
+
+    fn put_after_rate_check(&self, slot: SlotId, payload: Bytes) -> PutOutcome {
+        if payload.len() > self.policy.max_payload_bytes {
+            return PutOutcome::PayloadTooLarge;
+        }
 
         let now = Instant::now();
         let notify = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.check_ip_rate_locked(&mut state, ip, now) {
-                self.metrics.rate_limited.inc();
-                return PutOutcome::RateLimited;
-            }
             if Self::is_slot_cooled_down_locked(&state, slot, now) {
                 self.metrics.rate_limited.inc();
                 return PutOutcome::RateLimited;
@@ -428,7 +543,7 @@ impl RendezvousStore {
             state.slot_abuse.remove(&slot);
             self.metrics.put.inc();
             self.metrics.slots_active.set(state.slots.len() as i64);
-            state.waiters.get(&slot).cloned()
+            state.waiters.get(&slot).map(|w| w.notify.clone())
         };
 
         if let Some(notify) = notify {
@@ -441,14 +556,17 @@ impl RendezvousStore {
 
     /// Atomically reads and burns `slot`, optionally long-polling up to `wait`.
     pub async fn get(&self, ip: IpAddr, slot: SlotId, wait: Duration) -> GetOutcome {
+        if !self.check_ip_rate(ip) {
+            return GetOutcome::RateLimited;
+        }
+        self.get_after_rate_check(slot, wait).await
+    }
+
+    async fn get_after_rate_check(&self, slot: SlotId, wait: Duration) -> GetOutcome {
         let clamped_wait = wait.min(self.policy.max_wait);
         let now = Instant::now();
-        let notify = {
+        let (notify, _guard) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.check_ip_rate_locked(&mut state, ip, now) {
-                self.metrics.rate_limited.inc();
-                return GetOutcome::RateLimited;
-            }
             if Self::is_slot_cooled_down_locked(&state, slot, now) {
                 self.metrics.rate_limited.inc();
                 return GetOutcome::RateLimited;
@@ -464,11 +582,22 @@ impl RendezvousStore {
                 }
                 return GetOutcome::Miss;
             }
-            state
-                .waiters
-                .entry(slot)
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone()
+            if state.active_waiters >= self.policy.max_waiters {
+                self.metrics.rate_limited.inc();
+                return GetOutcome::Busy;
+            }
+            state.active_waiters += 1;
+            let entry = state.waiters.entry(slot).or_insert_with(|| WaiterEntry {
+                notify: Arc::new(Notify::new()),
+                count: 0,
+            });
+            entry.count += 1;
+            let notify = entry.notify.clone();
+            let guard = WaiterGuard {
+                state: self.state.clone(),
+                slot,
+            };
+            (notify, guard)
         };
 
         let deadline = tokio::time::Instant::now() + clamped_wait;
@@ -506,12 +635,6 @@ impl RendezvousStore {
         if tripped {
             self.metrics.rate_limited.inc();
         }
-        // Clean up waiter entry when nobody else holds it.
-        if let Some(entry) = state.waiters.get(&slot)
-            && Arc::strong_count(entry) <= 2
-        {
-            state.waiters.remove(&slot);
-        }
         GetOutcome::Miss
     }
 
@@ -531,12 +654,15 @@ impl RendezvousStore {
 
     /// Explicitly removes a slot (idempotent).
     pub fn delete(&self, ip: IpAddr, slot: SlotId) -> DeleteOutcome {
-        let now = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.check_ip_rate_locked(&mut state, ip, now) {
-            self.metrics.rate_limited.inc();
+        if !self.check_ip_rate(ip) {
             return DeleteOutcome::RateLimited;
         }
+        self.delete_after_rate_check(slot)
+    }
+
+    fn delete_after_rate_check(&self, slot: SlotId) -> DeleteOutcome {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let removed = state.slots.remove(&slot);
         self.metrics.slots_active.set(state.slots.len() as i64);
         match removed {
@@ -552,6 +678,10 @@ impl RendezvousStore {
     /// Handles an HTTP request targeting `/v1/rendezvous`.
     /// Never logs query parameters, slot identifiers, client IPs, or payloads.
     pub async fn handle_http(&self, req: Request<Incoming>, peer_ip: IpAddr) -> Response<Bytes> {
+        // Rate limit before parsing query/body to defend against slow-POST abuse.
+        if !self.check_ip_rate(peer_ip) {
+            return too_many_requests();
+        }
         let query = req.uri().query().unwrap_or("");
         let Some(slot) = parse_query_param(query, "slot").and_then(SlotId::parse) else {
             return plain_response(StatusCode::BAD_REQUEST, "invalid slot");
@@ -569,13 +699,17 @@ impl RendezvousStore {
                     return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "payload too large");
                 }
                 let limited = Limited::new(req.into_body(), self.policy.max_payload_bytes);
-                let payload = match limited.collect().await {
-                    Ok(collected) => collected.to_bytes(),
-                    Err(_) => {
+                let payload = match tokio::time::timeout(BODY_READ_TIMEOUT, limited.collect()).await
+                {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    Ok(Err(_)) => {
                         return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "payload too large");
                     }
+                    Err(_) => {
+                        return plain_response(StatusCode::REQUEST_TIMEOUT, "request timeout");
+                    }
                 };
-                match self.put(peer_ip, slot, payload) {
+                match self.put_after_rate_check(slot, payload) {
                     PutOutcome::Created { expires_at } => {
                         let mut res = Response::new(Bytes::new());
                         *res.status_mut() = StatusCode::CREATED;
@@ -606,7 +740,7 @@ impl RendezvousStore {
                     },
                 };
                 match self
-                    .get(peer_ip, slot, Duration::from_secs(wait_secs))
+                    .get_after_rate_check(slot, Duration::from_secs(wait_secs))
                     .await
                 {
                     GetOutcome::Hit(payload) => {
@@ -622,9 +756,12 @@ impl RendezvousStore {
                     }
                     GetOutcome::Miss => plain_response(StatusCode::NOT_FOUND, "not found"),
                     GetOutcome::RateLimited => too_many_requests(),
+                    GetOutcome::Busy => {
+                        plain_response(StatusCode::SERVICE_UNAVAILABLE, "too many waiters")
+                    }
                 }
             }
-            Method::DELETE => match self.delete(peer_ip, slot) {
+            Method::DELETE => match self.delete_after_rate_check(slot) {
                 DeleteOutcome::Deleted | DeleteOutcome::NotFound => {
                     let mut res = Response::new(Bytes::new());
                     *res.status_mut() = StatusCode::NO_CONTENT;
@@ -699,11 +836,40 @@ mod tests {
         assert!(SlotId::parse("0123456789ABCDEF0123456789abcdef").is_none());
         assert!(SlotId::parse("short").is_none());
         assert!(SlotId::parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none());
-        // Debug never exposes the slot hex.
         let s = slot(0xab);
         let dbg = format!("{s:?}");
         assert!(!dbg.contains("abab"));
         assert!(dbg.contains("redacted"));
+    }
+
+    #[test]
+    fn ipv6_rate_limit_aggregates_by_slash_64() {
+        let store = RendezvousStore::new(RendezvousPolicy {
+            rate_limit_per_ip_per_min: 2,
+            ..RendezvousPolicy::default()
+        });
+        let a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:0012::ffff".parse().unwrap();
+        let other_net: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+
+        assert!(matches!(
+            store.put(a, slot(1), Bytes::from_static(b"1")),
+            PutOutcome::Created { .. }
+        ));
+        assert!(matches!(
+            store.put(b, slot(2), Bytes::from_static(b"2")),
+            PutOutcome::Created { .. }
+        ));
+        // Same /64 prefix is rate limited on the 3rd request.
+        assert_eq!(
+            store.put(b, slot(3), Bytes::from_static(b"3")),
+            PutOutcome::RateLimited
+        );
+        // Distinct /64 prefix still succeeds.
+        assert!(matches!(
+            store.put(other_net, slot(3), Bytes::from_static(b"3")),
+            PutOutcome::Created { .. }
+        ));
     }
 
     #[tokio::test]
@@ -717,19 +883,15 @@ mod tests {
             PutOutcome::Created { .. }
         ));
         assert_eq!(store.active_slots(), 1);
-        // Overwrite rejected with Conflict.
         assert_eq!(store.put(ip(1), s, payload.clone()), PutOutcome::Conflict);
 
-        // First GET burns the slot.
         assert_eq!(
             store.get(ip(2), s, Duration::ZERO).await,
             GetOutcome::Hit(payload)
         );
         assert_eq!(store.active_slots(), 0);
-        // Second GET misses.
         assert_eq!(store.get(ip(2), s, Duration::ZERO).await, GetOutcome::Miss);
 
-        // Explicit delete wipes an active slot.
         assert!(matches!(
             store.put(ip(1), s, Bytes::from_static(b"to-wipe")),
             PutOutcome::Created { .. }
@@ -740,8 +902,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_poll_wakes_on_put_and_only_one_reader_wins() {
-        let store = RendezvousStore::new(RendezvousPolicy::default());
+    async fn long_poll_wakes_on_put_and_cleans_up_waiters_via_raii() {
+        let store = RendezvousStore::new(RendezvousPolicy {
+            max_waiters: 2,
+            ..RendezvousPolicy::default()
+        });
         let s = slot(2);
         let store_a = store.clone();
         let store_b = store.clone();
@@ -751,6 +916,13 @@ mod tests {
             tokio::spawn(async move { store_b.get(ip(2), s, Duration::from_secs(5)).await });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.active_waiters(), 2);
+        // Third concurrent waiter exceeds max_waiters and returns Busy (503).
+        assert_eq!(
+            store.get(ip(4), slot(3), Duration::from_secs(5)).await,
+            GetOutcome::Busy
+        );
+
         let payload = Bytes::from_static(b"wake-payload");
         assert!(matches!(
             store.put(ip(3), s, payload.clone()),
@@ -764,7 +936,21 @@ mod tests {
             .filter(|r| matches!(r, GetOutcome::Hit(b) if b == &payload))
             .count();
         assert_eq!(hits, 1, "burn-on-read must deliver to exactly one waiter");
+        assert_eq!(store.active_waiters(), 0);
         assert_eq!(store.metrics().get_hit.get(), 1);
+
+        // Cancelled long-poll future also releases its waiter immediately.
+        let cancelled_store = store.clone();
+        let cancelled = tokio::spawn(async move {
+            cancelled_store
+                .get(ip(5), slot(4), Duration::from_secs(30))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(store.active_waiters(), 1);
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(store.active_waiters(), 0);
     }
 
     #[tokio::test]
@@ -815,17 +1001,44 @@ mod tests {
         assert_eq!(store.get(ip(1), s, Duration::ZERO).await, GetOutcome::Miss);
         assert_eq!(store.get(ip(1), s, Duration::ZERO).await, GetOutcome::Miss);
         assert_eq!(store.get(ip(1), s, Duration::ZERO).await, GetOutcome::Miss);
-        // 4th request from same IP hits sliding window limit.
         assert_eq!(
             store.get(ip(1), slot(10), Duration::ZERO).await,
             GetOutcome::RateLimited
         );
-        // Different IP querying the abused slot hits cooldown.
         assert_eq!(
             store.get(ip(2), s, Duration::ZERO).await,
             GetOutcome::RateLimited
         );
         assert!(store.metrics().rate_limited.get() >= 2);
+    }
+
+    #[tokio::test]
+    async fn saturated_abuse_and_ip_tables_fail_closed() {
+        let store = RendezvousStore::new(RendezvousPolicy {
+            rate_limit_per_ip_per_min: 10,
+            slot_abuse_threshold: 1,
+            slot_cooldown: Duration::from_secs(60),
+            max_rate_limit_ips: 1,
+            max_abuse_entries: 1,
+            ..RendezvousPolicy::default()
+        });
+        // First miss puts slot(1) in active cooldown, filling max_abuse_entries = 1.
+        assert_eq!(
+            store.get(ip(1), slot(1), Duration::ZERO).await,
+            GetOutcome::Miss
+        );
+        // Second IP is rejected fail-closed because ip_windows is full.
+        assert_eq!(
+            store.get(ip(2), slot(2), Duration::ZERO).await,
+            GetOutcome::RateLimited
+        );
+        // Same IP missing a new slot fails closed on slot_abuse saturation (cannot evict active cooldown).
+        let before = store.metrics().rate_limited.get();
+        assert_eq!(
+            store.get(ip(1), slot(2), Duration::ZERO).await,
+            GetOutcome::Miss
+        );
+        assert!(store.metrics().rate_limited.get() > before);
     }
 
     #[test]
@@ -853,7 +1066,6 @@ mod tests {
             store.put(ip(2), s, Bytes::from_static(b"x")),
             PutOutcome::Conflict
         );
-        // Slot was burned and cooled down on the 3rd conflict.
         assert_eq!(store.active_slots(), 0);
         assert_eq!(
             store.put(ip(3), s, Bytes::from_static(b"y")),

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// Compact token prefix identifying format v1.
 pub const TOKEN_PREFIX: &str = "bcr1";
+/// Hard upper bound on encoded Bearer token length in bytes.
+pub const MAX_TOKEN_BYTES: usize = 4096;
 /// Default clock skew tolerance in seconds.
 pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 60;
 
@@ -113,6 +115,11 @@ impl TokenVerifier {
         }
     }
 
+    /// Configured clock skew tolerance in seconds.
+    pub fn clock_skew_secs(&self) -> u64 {
+        self.clock_skew_secs
+    }
+
     /// Parses hex-encoded Ed25519 public keys keyed by `kid`.
     pub fn parse_keys(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, PublicKey>> {
         let mut out = BTreeMap::new();
@@ -128,13 +135,17 @@ impl TokenVerifier {
     }
 
     /// Verifies signature, expiration (with clock skew), endpoint binding, and
-    /// region constraint.
+    /// region constraint. Empty `regions` is never treated as a wildcard; pass
+    /// `["*"]` explicitly to authorize all regions.
     pub fn verify(
         &self,
         token: &str,
         expected_endpoint: &EndpointId,
         now: u64,
     ) -> Result<TokenClaims, TokenError> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(TokenError::Malformed);
+        }
         let mut parts = token.split('.');
         let prefix = parts.next().ok_or(TokenError::Malformed)?;
         let payload_b64 = parts.next().ok_or(TokenError::Malformed)?;
@@ -163,6 +174,9 @@ impl TokenVerifier {
         if claims.jti.trim().is_empty() {
             return Err(TokenError::MissingClaim("jti"));
         }
+        if claims.exp < claims.iat {
+            return Err(TokenError::Malformed);
+        }
 
         let key = self.lookup_key(&claims.kid)?;
         let signing_input = format!("{TOKEN_PREFIX}.{payload_b64}");
@@ -181,7 +195,6 @@ impl TokenVerifier {
             return Err(TokenError::Expired);
         }
         if let Some(region) = &self.region
-            && !claims.regions.is_empty()
             && !claims.regions.iter().any(|r| r == "*" || r == region)
         {
             return Err(TokenError::RegionNotPermitted);
@@ -278,12 +291,38 @@ mod tests {
             Err(TokenError::RegionNotPermitted)
         );
 
-        let mut future_claims = ok_claims;
+        let mut future_claims = ok_claims.clone();
         future_claims.iat = now + 120;
         let future = issue_token(&future_claims, &issuer).unwrap();
         assert_eq!(
             verifier.verify(&future, &device, now),
             Err(TokenError::NotYetValid)
+        );
+
+        // Empty regions list is denied (no implicit wildcard).
+        let mut empty_regions = ok_claims.clone();
+        empty_regions.regions.clear();
+        let empty_tok = issue_token(&empty_regions, &issuer).unwrap();
+        assert_eq!(
+            verifier.verify(&empty_tok, &device, now),
+            Err(TokenError::RegionNotPermitted)
+        );
+
+        // exp < iat is rejected as malformed.
+        let mut reversed = ok_claims;
+        reversed.iat = now + 100;
+        reversed.exp = now + 50;
+        let reversed_tok = issue_token(&reversed, &issuer).unwrap();
+        assert_eq!(
+            verifier.verify(&reversed_tok, &device, now),
+            Err(TokenError::Malformed)
+        );
+
+        // Oversized token string is rejected before decoding.
+        let huge = format!("bcr1.{}.{}", "a".repeat(MAX_TOKEN_BYTES), "b");
+        assert_eq!(
+            verifier.verify(&huge, &device, now),
+            Err(TokenError::Malformed)
         );
     }
 }

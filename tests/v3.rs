@@ -349,7 +349,22 @@ async fn masque_quic_datagram_relay_forwards_and_enforces_security() {
     );
 
     // 3. Peer with expired token is rejected.
-    let expired_tok = mint(&peer_a, now - 120);
+    let expired_tok = issue_token(
+        &TokenClaims {
+            v: 1,
+            kid: "auth-1".into(),
+            endpoint_id: peer_a.public().to_string(),
+            tier: "pro".into(),
+            iat: now - 180,
+            exp: now - 120,
+            jti: "jti-expired".into(),
+            regions: vec!["ap-east".into()],
+            bps: None,
+            burst: None,
+        },
+        &issuer,
+    )
+    .unwrap();
     assert!(
         MasqueClient::connect(
             masque_addr,
@@ -468,6 +483,159 @@ async fn masque_quic_datagram_relay_forwards_and_enforces_security() {
     relay.reload().unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(relay.masque().unwrap().active_sessions(), 1);
+
+    client_a.close();
+    client_b.close();
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn masque_reload_evicts_unentitled_non_token_but_keeps_valid_token() {
+    let (dir, cert_path, key_path, roots) = self_signed_tls();
+    let ent_path = dir.path().join("entitlements.json");
+    let issuer = key(91);
+    let token_peer = key(21);
+    let ent_peer = key(22);
+
+    std::fs::write(
+        &ent_path,
+        format!(
+            r#"{{"endpoints": {{"{}": "standard"}}}}"#,
+            ent_peer.public()
+        ),
+    )
+    .unwrap();
+
+    let config = Config::parse(&format!(
+        r#"
+        hostname = "127.0.0.1"
+        quic = false
+        metrics = false
+        [bind]
+        http = "127.0.0.1:0"
+        https = "127.0.0.1:0"
+        [tls]
+        mode = "files"
+        cert = "{}"
+        key = "{}"
+        [access]
+        default_tier = ""
+        entitlements = "{}"
+        [tokens]
+        enabled = true
+        clock_skew_secs = 60
+        region = "ap-east"
+        [tokens.public_keys]
+        auth-1 = "{}"
+        [masque]
+        enabled = true
+        bind = "127.0.0.1:0"
+        max_datagram_payload = 1200
+        max_sessions = 10
+        idle_timeout_secs = 15
+        keep_alive_secs = 5
+        "#,
+        cert_path.display(),
+        key_path.display(),
+        ent_path.display(),
+        issuer.public(),
+    ))
+    .unwrap();
+
+    let relay = Relay::spawn(config, None).await.unwrap();
+    let addr = relay.masque_addr().unwrap();
+    let now = unix_now();
+    let tok = issue_token(
+        &TokenClaims {
+            v: 1,
+            kid: "auth-1".into(),
+            endpoint_id: token_peer.public().to_string(),
+            tier: "pro".into(),
+            iat: now - 5,
+            exp: now + 300,
+            jti: "jti-keep".into(),
+            regions: vec!["ap-east".into()],
+            bps: None,
+            burst: None,
+        },
+        &issuer,
+    )
+    .unwrap();
+
+    let c_tok = MasqueClient::connect(addr, "127.0.0.1", roots.clone(), &token_peer, Some(&tok))
+        .await
+        .unwrap();
+    let c_ent = MasqueClient::connect(addr, "127.0.0.1", roots, &ent_peer, None)
+        .await
+        .unwrap();
+    assert_eq!(relay.masque().unwrap().active_sessions(), 2);
+
+    // Removing ent_peer from entitlements kicks only ent_peer; token_peer stays connected.
+    std::fs::write(&ent_path, r#"{"endpoints": {}}"#).unwrap();
+    relay.reload().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(relay.masque().unwrap().active_sessions(), 1);
+
+    c_tok.close();
+    c_ent.close();
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn masque_enforces_token_bucket_rate_limit() {
+    let (_dir, cert_path, key_path, roots) = self_signed_tls();
+    let peer_a = key(31);
+    let peer_b = key(32);
+    let config = Config::parse(&format!(
+        r#"
+        hostname = "127.0.0.1"
+        quic = false
+        metrics = false
+        [bind]
+        http = "127.0.0.1:0"
+        https = "127.0.0.1:0"
+        [tls]
+        mode = "files"
+        cert = "{}"
+        key = "{}"
+        [limits]
+        bytes_per_second = 100
+        burst_bytes = 100
+        [masque]
+        enabled = true
+        bind = "127.0.0.1:0"
+        max_datagram_payload = 1200
+        max_sessions = 10
+        idle_timeout_secs = 10
+        keep_alive_secs = 5
+        "#,
+        cert_path.display(),
+        key_path.display(),
+    ))
+    .unwrap();
+    let relay = Relay::spawn(config, None).await.unwrap();
+    let addr = relay.masque_addr().unwrap();
+    let mut client_a = MasqueClient::connect(addr, "127.0.0.1", roots.clone(), &peer_a, None)
+        .await
+        .unwrap();
+    let client_b = MasqueClient::connect(addr, "127.0.0.1", roots, &peer_b, None)
+        .await
+        .unwrap();
+    let alias_b = client_a
+        .lookup_peer_alias(&peer_b.public())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // First 60 B fits within burst=100 B; second 60 B exceeds remaining 40 B and is dropped.
+    let before_drops = relay.masque().unwrap().metrics().datagram_dropped.get();
+    client_a.send_to(alias_b, &[1u8; 60]).unwrap();
+    client_a.send_to(alias_b, &[2u8; 60]).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        relay.masque().unwrap().metrics().datagram_dropped.get() > before_drops,
+        "rate-limited datagram must be dropped without blocking"
+    );
 
     client_a.close();
     client_b.close();

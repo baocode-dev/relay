@@ -3,25 +3,33 @@
 //! Peers connect over QUIC (TLS 1.3, reusing the relay's certificate) with ALPN
 //! `baocode-masque-v1`, prove possession of their Ed25519 `EndpointId` via a
 //! server-issued challenge on a reliable bidirectional control stream (with an
-//! optional stateless Bearer token), and receive a compact 4-byte peer alias.
+//! optional stateless Bearer token), and receive a CSPRNG-random 4-byte peer
+//! alias.
+//!
+//! The Ed25519 challenge signature binds:
+//! - domain prefix `baocode/masque-auth/v1`
+//! - 32-byte server nonce
+//! - 32-byte TLS 1.3 exporter keying material (`EXPORTER-baocode-masque-v1`)
+//! - 32-byte SHA-256 digest of the presented Bearer token (or empty bytes)
 //!
 //! Forwarding strictly isolates authenticated, admitted peers:
+//! - Pre-authentication handshakes are bounded by a dedicated semaphore.
 //! - Datagrams arriving before control-stream authentication are dropped.
 //! - Unknown or disconnected target aliases are dropped.
-//! - Banned peers are rejected at handshake and removed immediately on reload.
+//! - Banned peers are rejected at handshake (zero-copy check on the hot path)
+//!   and removed immediately on reload; unentitled non-token sessions are also
+//!   evicted on reload while unexpired Bearer-token sessions are preserved.
+//! - Per-session non-blocking token buckets enforce `[limits]` without stalling
+//!   other peers.
 //! - Frames exceeding the configured MTU payload budget are rejected safely.
-//! - Data-plane frames are carried as unreliable QUIC Datagrams
-//!   (`[4B alias BE][payload]`), eliminating head-of-line blocking and double
-//!   retransmission.
+//! - Sessions are released via an RAII `SessionGuard` so failed `MSG_AUTH_OK`
+//!   writes or cancelled tasks never leak registry entries or gauges.
 
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicU32, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -33,21 +41,33 @@ use noq::{
     VarInt,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
-use ring::rand::{SecureRandom, SystemRandom};
-use tokio::task::{JoinHandle, JoinSet};
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use tokio::{
+    sync::Semaphore,
+    task::{JoinHandle, JoinSet},
+};
 
-use crate::access::Gate;
+use crate::{access::Gate, config::Limits};
 
 /// ALPN identifier negotiated by the QUIC Datagram relay.
 pub const MASQUE_ALPN: &[u8] = b"baocode-masque-v1";
 /// Domain separation prefix for the Ed25519 authentication challenge.
 pub const AUTH_CHALLENGE_DOMAIN: &[u8] = b"baocode/masque-auth/v1";
+/// RFC 5705 / TLS 1.3 exporter label for channel binding.
+pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPORTER-baocode-masque-v1";
 /// Size of the 4-byte peer alias prefix on every relayed datagram.
 pub const ALIAS_LEN: usize = 4;
 /// Default inner payload budget safe under IPv6's 1280 B minimum MTU.
 pub const DEFAULT_MAX_DATAGRAM_PAYLOAD: usize = 1200;
+/// Bounded per-connection QUIC datagram buffer size (256 KiB).
+const DATAGRAM_BUFFER_BYTES: usize = 256 << 10;
 /// Maximum control-stream token length in bytes.
 const MAX_TOKEN_BYTES: usize = 4096;
+/// Upper bound on simultaneous unauthenticated handshakes.
+const MAX_PENDING_HANDSHAKES: usize = 1024;
 
 const MSG_CHALLENGE: u8 = 0x01;
 const MSG_AUTH: u8 = 0x02;
@@ -69,6 +89,7 @@ pub struct MasqueSettings {
     pub max_sessions: usize,
     pub idle_timeout: Duration,
     pub keep_alive: Duration,
+    pub limits: Limits,
 }
 
 impl Default for MasqueSettings {
@@ -79,6 +100,7 @@ impl Default for MasqueSettings {
             max_sessions: 10_000,
             idle_timeout: Duration::from_secs(30),
             keep_alive: Duration::from_secs(10),
+            limits: Limits::default(),
         }
     }
 }
@@ -89,7 +111,7 @@ impl Default for MasqueSettings {
 pub struct MasqueMetrics {
     /// Currently authenticated QUIC Datagram relay sessions.
     pub masque_sessions: Gauge,
-    /// Datagrams dropped (unauthenticated, unknown target, over-MTU, or full buffer).
+    /// Datagrams dropped (unauthenticated, unknown target, over-MTU, rate limited, or full buffer).
     pub datagram_dropped: Counter,
     /// Datagrams successfully forwarded to an admitted peer.
     pub datagram_forwarded: Counter,
@@ -99,9 +121,65 @@ pub struct MasqueMetrics {
     pub masque_auth_denied: Counter,
 }
 
+/// Non-blocking byte-oriented token bucket enforcing per-session ingress limits.
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    cached_limits: Limits,
+}
+
+impl TokenBucket {
+    fn new(limits: Limits) -> Self {
+        let initial = effective_burst(limits) as f64;
+        Self {
+            tokens: initial,
+            last_refill: Instant::now(),
+            cached_limits: limits,
+        }
+    }
+
+    fn allow(&mut self, bytes: usize, limits: Limits) -> bool {
+        if limits.bytes_per_second == 0 {
+            self.cached_limits = limits;
+            return true;
+        }
+        let now = Instant::now();
+        let burst = effective_burst(limits) as f64;
+        if limits != self.cached_limits {
+            self.cached_limits = limits;
+            self.tokens = self.tokens.min(burst);
+            self.last_refill = now;
+        } else {
+            let elapsed = now
+                .saturating_duration_since(self.last_refill)
+                .as_secs_f64();
+            self.tokens = (self.tokens + elapsed * limits.bytes_per_second as f64).min(burst);
+            self.last_refill = now;
+        }
+        let need = bytes as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn effective_burst(limits: Limits) -> u32 {
+    if limits.burst_bytes > 0 {
+        limits.burst_bytes
+    } else {
+        limits
+            .bytes_per_second
+            .max(DEFAULT_MAX_DATAGRAM_PAYLOAD as u32)
+    }
+}
+
 #[derive(Clone)]
 struct PeerSession {
     endpoint_id: EndpointId,
+    token_exp: Option<u64>,
     conn: Connection,
 }
 
@@ -114,25 +192,69 @@ struct PeerRegistry {
 struct RelayShared {
     gate: Gate,
     settings: MasqueSettings,
+    limits: RwLock<Limits>,
     registry: RwLock<PeerRegistry>,
-    next_alias: AtomicU32,
+    rng: SystemRandom,
     metrics: Arc<MasqueMetrics>,
 }
 
-impl RelayShared {
-    fn allocate_alias(&self, reg: &PeerRegistry) -> u32 {
-        loop {
-            let candidate = self.next_alias.fetch_add(1, Ordering::Relaxed);
-            if candidate != 0 && !reg.by_alias.contains_key(&candidate) {
-                return candidate;
-            }
-        }
+/// RAII guard guaranteeing a registered MASQUE session is always removed from
+/// the registry and gauge on every exit path (including failed `MSG_AUTH_OK`
+/// writes and task cancellation).
+struct SessionGuard {
+    shared: Arc<RelayShared>,
+    endpoint_id: EndpointId,
+    alias: u32,
+}
+
+impl SessionGuard {
+    fn alias(&self) -> u32 {
+        self.alias
     }
 
-    fn register(&self, endpoint_id: EndpointId, conn: Connection) -> Result<u32, ()> {
+    fn endpoint_id(&self) -> EndpointId {
+        self.endpoint_id
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.shared.unregister(&self.endpoint_id, self.alias);
+    }
+}
+
+impl RelayShared {
+    fn current_limits(&self) -> Limits {
+        *self.limits.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_limits(&self, limits: Limits) {
+        *self.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
+    }
+
+    fn allocate_alias(&self, reg: &PeerRegistry) -> Result<u32> {
+        let mut buf = [0u8; 4];
+        for _ in 0..64 {
+            self.rng
+                .fill(&mut buf)
+                .map_err(|_| anyhow!("csprng failure"))?;
+            let candidate = u32::from_be_bytes(buf);
+            if candidate != 0 && !reg.by_alias.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        bail!("failed to allocate unique random peer alias")
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        endpoint_id: EndpointId,
+        token_exp: Option<u64>,
+        conn: Connection,
+    ) -> Result<SessionGuard> {
         let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
         if !reg.by_id.contains_key(&endpoint_id) && reg.by_id.len() >= self.settings.max_sessions {
-            return Err(());
+            bail!("relay session table full");
         }
         if let Some(old_alias) = reg.by_id.remove(&endpoint_id)
             && let Some(old) = reg.by_alias.remove(&old_alias)
@@ -141,12 +263,22 @@ impl RelayShared {
                 .close(VarInt::from_u32(CLOSE_DENIED), b"superseded");
             self.metrics.masque_sessions.dec();
         }
-        let alias = self.allocate_alias(&reg);
+        let alias = self.allocate_alias(&reg)?;
         reg.by_id.insert(endpoint_id, alias);
-        reg.by_alias
-            .insert(alias, PeerSession { endpoint_id, conn });
+        reg.by_alias.insert(
+            alias,
+            PeerSession {
+                endpoint_id,
+                token_exp,
+                conn,
+            },
+        );
         self.metrics.masque_sessions.inc();
-        Ok(alias)
+        Ok(SessionGuard {
+            shared: self.clone(),
+            endpoint_id,
+            alias,
+        })
     }
 
     fn unregister(&self, endpoint_id: &EndpointId, alias: u32) {
@@ -179,17 +311,48 @@ impl RelayShared {
         }
     }
 
+    /// Disconnects any active session that is banned, expired, or no longer
+    /// admitted under the current access rules (while preserving unexpired
+    /// Bearer-token sessions that are not banned).
+    fn disconnect_revoked(&self, gate: &Gate) -> usize {
+        let to_drop: Vec<(EndpointId, u32, Connection)> = {
+            let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
+            let revoked: Vec<(EndpointId, u32)> = reg
+                .by_alias
+                .iter()
+                .filter(|(_, s)| !gate.is_peer_admitted(&s.endpoint_id, s.token_exp))
+                .map(|(alias, s)| (s.endpoint_id, *alias))
+                .collect();
+            let mut out = Vec::with_capacity(revoked.len());
+            for (id, alias) in revoked {
+                if reg.by_id.get(&id) == Some(&alias) {
+                    reg.by_id.remove(&id);
+                }
+                if let Some(session) = reg.by_alias.remove(&alias) {
+                    out.push((id, alias, session.conn));
+                }
+            }
+            out
+        };
+        let count = to_drop.len();
+        for (_, _, conn) in to_drop {
+            self.metrics.masque_sessions.dec();
+            conn.close(VarInt::from_u32(CLOSE_DENIED), b"revoked");
+        }
+        count
+    }
+
     fn lookup_alias(&self, target: &EndpointId) -> Option<u32> {
         let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
         let alias = *reg.by_id.get(target)?;
-        // Never advertise a peer that has since been banned.
-        if self.gate.rules().banned.contains_key(target) {
+        // Zero-copy ban check: never advertise a banned peer.
+        if self.gate.is_banned(target) {
             return None;
         }
         Some(alias)
     }
 
-    fn forward_datagram(&self, sender_alias: u32, frame: Bytes) {
+    fn forward_datagram(&self, sender_alias: u32, frame: Bytes, bucket: &mut TokenBucket) {
         let max_frame = ALIAS_LEN + self.settings.max_datagram_payload;
         if frame.len() < ALIAS_LEN || frame.len() > max_frame {
             self.metrics.datagram_dropped.inc();
@@ -197,6 +360,11 @@ impl RelayShared {
         }
         let target_alias = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
         let payload = &frame[ALIAS_LEN..];
+
+        if !bucket.allow(payload.len(), self.current_limits()) {
+            self.metrics.datagram_dropped.inc();
+            return;
+        }
 
         let target = {
             let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
@@ -206,7 +374,8 @@ impl RelayShared {
             self.metrics.datagram_dropped.inc();
             return;
         };
-        if self.gate.rules().banned.contains_key(&target.endpoint_id) {
+        // Zero-copy ban check (no Rules HashMap cloning on hot path).
+        if self.gate.is_banned(&target.endpoint_id) {
             self.metrics.datagram_dropped.inc();
             return;
         }
@@ -265,8 +434,8 @@ impl MasqueRelay {
                 .context("invalid MASQUE idle_timeout")?,
         ));
         transport.keep_alive_interval(Some(settings.keep_alive));
-        transport.datagram_receive_buffer_size(Some(4 << 20));
-        transport.datagram_send_buffer_size(4 << 20);
+        transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
+        transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
         server_config.transport = Arc::new(transport);
 
         let endpoint = Endpoint::server(server_config, settings.bind)
@@ -275,14 +444,21 @@ impl MasqueRelay {
             .local_addr()
             .context("reading MASQUE local address")?;
 
+        let limits = settings.limits;
+        let max_handshakes = settings.max_sessions.clamp(1, MAX_PENDING_HANDSHAKES);
         let shared = Arc::new(RelayShared {
             gate,
             settings,
+            limits: RwLock::new(limits),
             registry: RwLock::new(PeerRegistry::default()),
-            next_alias: AtomicU32::new(1),
+            rng: SystemRandom::new(),
             metrics: Arc::new(MasqueMetrics::default()),
         });
-        let accept_task = tokio::spawn(accept_loop(endpoint.clone(), shared.clone()));
+        let accept_task = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            shared.clone(),
+            Arc::new(Semaphore::new(max_handshakes)),
+        ));
         tracing::info!(addr = %local_addr, "masque quic datagram relay up");
         Ok(Self {
             endpoint,
@@ -309,13 +485,13 @@ impl MasqueRelay {
             .len()
     }
 
-    /// Disconnects an authenticated peer immediately (used on rule reload/ban).
+    /// Disconnects an authenticated peer immediately.
     pub fn disconnect_peer(&self, id: &EndpointId) -> bool {
         self.shared.disconnect_peer(id)
     }
 
-    /// Returns a lightweight cloneable handle to disconnect revoked peers from
-    /// background reload tasks.
+    /// Returns a lightweight cloneable handle to manage revoked peers and rate
+    /// limits from background reload tasks.
     pub fn handle(&self) -> MasqueHandle {
         MasqueHandle(self.shared.clone())
     }
@@ -328,13 +504,21 @@ impl MasqueRelay {
     }
 }
 
-/// Cloneable control handle for revoking authenticated MASQUE peers.
+/// Cloneable control handle for revoking MASQUE peers and updating limits.
 #[derive(Clone)]
 pub struct MasqueHandle(Arc<RelayShared>);
 
 impl MasqueHandle {
     pub fn disconnect_peer(&self, id: &EndpointId) -> bool {
         self.0.disconnect_peer(id)
+    }
+
+    pub fn disconnect_revoked(&self, gate: &Gate) -> usize {
+        self.0.disconnect_revoked(gate)
+    }
+
+    pub fn set_rate_limit(&self, limits: Limits) {
+        self.0.set_limits(limits);
     }
 }
 
@@ -345,22 +529,36 @@ impl Drop for MasqueRelay {
     }
 }
 
-async fn accept_loop(endpoint: Endpoint, shared: Arc<RelayShared>) {
+async fn accept_loop(
+    endpoint: Endpoint,
+    shared: Arc<RelayShared>,
+    handshake_permits: Arc<Semaphore>,
+) {
     let mut sessions = JoinSet::new();
     while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = handshake_permits.clone().try_acquire_owned() else {
+            shared.metrics.masque_auth_denied.inc();
+            incoming.refuse();
+            continue;
+        };
         let shared = shared.clone();
         sessions.spawn(async move {
-            let Ok(conn) = incoming.await else {
-                return;
+            let conn = match incoming.await {
+                Ok(conn) => conn,
+                Err(_) => return,
             };
-            handle_connection(conn, shared).await;
+            handle_connection(conn, shared, permit).await;
         });
         while sessions.try_join_next().is_some() {}
     }
     sessions.shutdown().await;
 }
 
-async fn handle_connection(conn: Connection, shared: Arc<RelayShared>) {
+async fn handle_connection(
+    conn: Connection,
+    shared: Arc<RelayShared>,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     // Reject any datagrams received before the control stream authenticates.
     let auth_result = tokio::select! {
         biased;
@@ -368,16 +566,22 @@ async fn handle_connection(conn: Connection, shared: Arc<RelayShared>) {
         _ = drop_preauth_datagrams(&conn, &shared) => return,
     };
 
-    let Ok(Ok((endpoint_id, alias, mut send, mut recv))) = auth_result else {
+    // Release the unauthenticated-handshake permit as soon as auth completes or fails.
+    drop(handshake_permit);
+
+    let Ok(Ok((guard, mut send, mut recv))) = auth_result else {
         conn.close(VarInt::from_u32(CLOSE_UNAUTH), b"auth failed");
         return;
     };
+    let alias = guard.alias();
+    let _guard = guard;
 
     let datagram_conn = conn.clone();
     let datagram_shared = shared.clone();
+    let mut bucket = TokenBucket::new(shared.current_limits());
     let mut datagram_task = tokio::spawn(async move {
         while let Ok(frame) = datagram_conn.read_datagram().await {
-            datagram_shared.forward_datagram(alias, frame);
+            datagram_shared.forward_datagram(alias, frame, &mut bucket);
         }
     });
 
@@ -421,7 +625,7 @@ async fn handle_connection(conn: Connection, shared: Arc<RelayShared>) {
             datagram_task.abort();
         }
     }
-    shared.unregister(&endpoint_id, alias);
+    // `_guard` drops here (or on task cancellation) and unregisters the session.
     conn.close(VarInt::from_u32(0), b"closed");
 }
 
@@ -433,17 +637,22 @@ async fn drop_preauth_datagrams(conn: &Connection, shared: &RelayShared) {
 
 async fn authenticate_peer(
     conn: &Connection,
-    shared: &RelayShared,
-) -> Result<(EndpointId, u32, SendStream, RecvStream)> {
+    shared: &Arc<RelayShared>,
+) -> Result<(SessionGuard, SendStream, RecvStream)> {
     // Server opens the bidirectional control stream and writes the challenge
     // immediately so the stream frame is transmitted without waiting for the
     // client to send a dummy byte first.
     let (mut send, mut recv) = conn.open_bi().await.context("opening control stream")?;
 
     let mut nonce = [0u8; 32];
-    SystemRandom::new()
+    shared
+        .rng
         .fill(&mut nonce)
-        .map_err(|_| anyhow!("rng failure"))?;
+        .map_err(|_| anyhow!("csprng failure"))?;
+    let mut ekm = [0u8; 32];
+    conn.export_keying_material(&mut ekm, TLS_EXPORTER_LABEL, &nonce)
+        .map_err(|_| anyhow!("tls exporter failed"))?;
+
     let mut challenge = [0u8; 33];
     challenge[0] = MSG_CHALLENGE;
     challenge[1..33].copy_from_slice(&nonce);
@@ -467,10 +676,17 @@ async fn authenticate_peer(
         send_auth_err(&mut send, "token too large").await;
         bail!("token too large");
     }
-    let token = if token_len > 0 {
-        let mut token_bytes = vec![0u8; token_len];
-        recv.read_exact(&mut token_bytes).await?;
-        match String::from_utf8(token_bytes) {
+    let token_bytes = if token_len > 0 {
+        let mut buf = vec![0u8; token_len];
+        recv.read_exact(&mut buf).await?;
+        buf
+    } else {
+        Vec::new()
+    };
+    let token = if token_bytes.is_empty() {
+        None
+    } else {
+        match String::from_utf8(token_bytes.clone()) {
             Ok(s) => Some(s),
             Err(_) => {
                 shared.metrics.masque_auth_denied.inc();
@@ -478,8 +694,6 @@ async fn authenticate_peer(
                 bail!("invalid token encoding");
             }
         }
-    } else {
-        None
     };
 
     let endpoint_id = match PublicKey::from_bytes(&id_bytes) {
@@ -491,35 +705,43 @@ async fn authenticate_peer(
         }
     };
     let sig = Signature::from_bytes(&sig_bytes);
-    let signed_msg = auth_signing_bytes(&nonce);
+    let signed_msg = auth_signing_bytes(&nonce, &ekm, &token_bytes);
     if endpoint_id.verify(&signed_msg, &sig).is_err() {
         shared.metrics.masque_auth_denied.inc();
         send_auth_err(&mut send, "bad signature").await;
         bail!("bad signature");
     }
 
-    if let Err(reason) = shared.gate.decide_peer(&endpoint_id, token.as_deref()) {
-        shared.metrics.masque_auth_denied.inc();
-        send_auth_err(&mut send, reason).await;
-        conn.close(VarInt::from_u32(CLOSE_DENIED), reason.as_bytes());
-        bail!("access denied: {reason}");
-    }
+    let token_exp = match shared.gate.decide_peer(&endpoint_id, token.as_deref()) {
+        Ok((_tier, exp)) => exp,
+        Err(reason) => {
+            shared.metrics.masque_auth_denied.inc();
+            send_auth_err(&mut send, reason).await;
+            conn.close(VarInt::from_u32(CLOSE_DENIED), reason.as_bytes());
+            bail!("access denied: {reason}");
+        }
+    };
 
-    let Ok(alias) = shared.register(endpoint_id, conn.clone()) else {
-        shared.metrics.masque_auth_denied.inc();
-        send_auth_err(&mut send, "relay full").await;
-        conn.close(VarInt::from_u32(CLOSE_FULL), b"relay full");
-        bail!("relay session table full");
+    let guard = match shared.register(endpoint_id, token_exp, conn.clone()) {
+        Ok(guard) => guard,
+        Err(e) => {
+            shared.metrics.masque_auth_denied.inc();
+            send_auth_err(&mut send, "relay full").await;
+            conn.close(VarInt::from_u32(CLOSE_FULL), b"relay full");
+            return Err(e);
+        }
     };
 
     let mut ok = [0u8; 7];
     ok[0] = MSG_AUTH_OK;
-    ok[1..5].copy_from_slice(&alias.to_be_bytes());
+    ok[1..5].copy_from_slice(&guard.alias().to_be_bytes());
     let max_payload = (shared.settings.max_datagram_payload).min(u16::MAX as usize) as u16;
     ok[5..7].copy_from_slice(&max_payload.to_be_bytes());
+    // If writing MSG_AUTH_OK fails, `guard` is dropped automatically and cleans up.
     send.write_all(&ok).await?;
 
-    Ok((endpoint_id, alias, send, recv))
+    let _ = guard.endpoint_id();
+    Ok((guard, send, recv))
 }
 
 async fn send_auth_err(send: &mut SendStream, reason: &str) {
@@ -533,10 +755,13 @@ async fn send_auth_err(send: &mut SendStream, reason: &str) {
     let _ = send.finish();
 }
 
-fn auth_signing_bytes(nonce: &[u8; 32]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(AUTH_CHALLENGE_DOMAIN.len() + 32);
+fn auth_signing_bytes(nonce: &[u8; 32], tls_ekm: &[u8; 32], token_bytes: &[u8]) -> Vec<u8> {
+    let token_hash = digest::digest(&digest::SHA256, token_bytes);
+    let mut msg = Vec::with_capacity(AUTH_CHALLENGE_DOMAIN.len() + 32 + 32 + 32);
     msg.extend_from_slice(AUTH_CHALLENGE_DOMAIN);
     msg.extend_from_slice(nonce);
+    msg.extend_from_slice(tls_ekm);
+    msg.extend_from_slice(token_hash.as_ref());
     msg
 }
 
@@ -558,7 +783,8 @@ pub struct MasqueClient {
 
 impl MasqueClient {
     /// Connects to the QUIC Datagram relay, authenticates with `secret_key`
-    /// (and optional Bearer token), and returns an active session.
+    /// (binding the TLS session and optional Bearer token), and returns an
+    /// active session.
     pub async fn connect(
         server_addr: SocketAddr,
         server_name: &str,
@@ -576,9 +802,13 @@ impl MasqueClient {
         let mut nonce = [0u8; 32];
         recv.read_exact(&mut nonce).await?;
 
-        let sig = secret_key.sign(&auth_signing_bytes(&nonce));
+        let mut ekm = [0u8; 32];
+        conn.export_keying_material(&mut ekm, TLS_EXPORTER_LABEL, &nonce)
+            .map_err(|_| anyhow!("tls exporter failed"))?;
+
         let token_bytes = token.map(str::as_bytes).unwrap_or(&[]);
         let token_len = u16::try_from(token_bytes.len()).context("token too long")?;
+        let sig = secret_key.sign(&auth_signing_bytes(&nonce, &ekm, token_bytes));
 
         let mut auth = Vec::with_capacity(1 + 32 + 64 + 2 + token_bytes.len());
         auth.push(MSG_AUTH);

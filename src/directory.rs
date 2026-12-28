@@ -31,6 +31,7 @@ pub enum RelayStatus {
 
 /// A single relay node entry in the signed directory manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayEntry {
     pub id: String,
     pub url: String,
@@ -47,6 +48,7 @@ pub struct RelayEntry {
 
 /// Unsigned directory payload covered by the Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectoryPayload {
     pub version: u64,
     pub issued_at: u64,
@@ -167,10 +169,28 @@ impl SignedDirectory {
         })
     }
 
+    /// Reads and parses a signed directory JSON file strictly rejecting unknown
+    /// fields at both top-level and nested payload/entry objects.
+    pub fn parse_strict(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| anyhow!("directory manifest must be a JSON object"))?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "version" | "issued_at" | "expires_at" | "key_id" | "relays" | "signature"
+            ) {
+                bail!("unknown directory manifest field: {key}");
+            }
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
     /// Reads and parses a signed directory JSON file.
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+        Self::parse_strict(&bytes).with_context(|| format!("parsing {}", path.display()))
     }
 }
 
@@ -327,9 +347,10 @@ impl DirectoryStore {
     }
 
     /// Reads and verifies the configured directory file, keeping the previous
-    /// valid snapshot if loading or verification fails.
+    /// valid snapshot if loading or verification fails. Re-checks the monotonic
+    /// anti-rollback floor under the write lock to prevent concurrent races.
     pub fn reload(&self) -> Result<()> {
-        let (path, mut verifier_snapshot, verify_signatures) = {
+        let (path, verifier_snapshot, verify_signatures) = {
             let inner = self.0.read().unwrap_or_else(|e| e.into_inner());
             (
                 inner.path.clone(),
@@ -341,11 +362,11 @@ impl DirectoryStore {
             return Ok(());
         };
         let raw = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let dir: SignedDirectory =
-            serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        let dir = SignedDirectory::parse_strict(&raw)
+            .with_context(|| format!("parsing {}", path.display()))?;
         if verify_signatures {
             verifier_snapshot
-                .verify_and_accept(&dir, unix_now())
+                .verify(&dir, unix_now())
                 .map_err(|e| anyhow!("directory verification failed: {e}"))?;
         } else if dir.payload.version < verifier_snapshot.highest_version {
             bail!(
@@ -353,13 +374,23 @@ impl DirectoryStore {
                 dir.payload.version,
                 verifier_snapshot.highest_version
             );
-        } else if dir.payload.version > verifier_snapshot.highest_version {
-            verifier_snapshot.highest_version = dir.payload.version;
         }
-        let json = Bytes::from(raw);
+        // Serve sanitized re-serialized JSON rather than arbitrary raw file bytes.
+        let clean_json = Bytes::from(
+            serde_json::to_vec(&dir).context("re-serializing verified directory manifest")?,
+        );
         let mut inner = self.0.write().unwrap_or_else(|e| e.into_inner());
-        inner.verifier = verifier_snapshot;
-        inner.cached_json = Some(json);
+        if dir.payload.version < inner.verifier.highest_version {
+            bail!(
+                "directory version {} < accepted {}",
+                dir.payload.version,
+                inner.verifier.highest_version
+            );
+        }
+        if dir.payload.version > inner.verifier.highest_version {
+            inner.verifier.highest_version = dir.payload.version;
+        }
+        inner.cached_json = Some(clean_json);
         inner.cached = Some(dir);
         Ok(())
     }
@@ -548,5 +579,13 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec_pretty(&v2).unwrap()).unwrap();
         store.reload().unwrap();
         assert_eq!(store.current().unwrap().payload.version, 2);
+        // Served JSON is cleanly re-serialized (no pretty-print newlines).
+        assert!(!store.current_json().unwrap().contains(&b'\n'));
+
+        // Unknown fields are rejected by deny_unknown_fields.
+        let mut raw_val = serde_json::to_value(&v2).unwrap();
+        raw_val["extra_field"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&raw_val).unwrap()).unwrap();
+        assert!(store.reload().is_err());
     }
 }

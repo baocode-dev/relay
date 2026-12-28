@@ -239,6 +239,7 @@ impl RendezvousConfig {
             rate_limit_per_ip_per_min: self.rate_limit_per_ip_per_min,
             slot_abuse_threshold: self.slot_abuse_threshold,
             slot_cooldown: Duration::from_secs(self.slot_cooldown_secs),
+            ..RendezvousPolicy::default()
         }
     }
 
@@ -302,6 +303,9 @@ impl Default for DirectoryConfig {
 impl DirectoryConfig {
     fn check(&self) -> Result<()> {
         if self.enabled {
+            if self.public_keys.is_empty() {
+                bail!("public_keys cannot be empty when [directory] is enabled");
+            }
             DirectoryVerifier::parse_keys(&self.public_keys)?;
         }
         Ok(())
@@ -372,12 +376,15 @@ impl Default for MasqueConfig {
 }
 
 impl MasqueConfig {
-    fn check(&self, has_tls: bool) -> Result<()> {
+    fn check(&self, tls: Option<&Tls>) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        if !has_tls {
-            bail!("masque needs tls (mode = \"files\")");
+        match tls {
+            Some(Tls::Files { .. }) => {}
+            Some(Tls::Letsencrypt { .. }) | None => {
+                bail!("masque needs tls (mode = \"files\")");
+            }
         }
         if !(64..=1400).contains(&self.max_datagram_payload) {
             bail!("max_datagram_payload must be within 64..=1400");
@@ -387,6 +394,9 @@ impl MasqueConfig {
         }
         if self.idle_timeout_secs == 0 {
             bail!("idle_timeout_secs must be > 0");
+        }
+        if self.keep_alive_secs == 0 || self.keep_alive_secs >= self.idle_timeout_secs {
+            bail!("keep_alive_secs must be > 0 and < idle_timeout_secs");
         }
         Ok(())
     }
@@ -467,7 +477,7 @@ impl Config {
         self.directory.check().context("in [directory]")?;
         self.tokens.check().context("in [tokens]")?;
         self.masque
-            .check(self.tls.is_some())
+            .check(self.tls.as_ref())
             .context("in [masque]")?;
         Ok(())
     }
@@ -650,8 +660,28 @@ mod tests {
         assert!(config.masque.enabled);
         assert_eq!(config.masque.max_datagram_payload, 1200);
 
-        // MASQUE requires TLS.
+        // MASQUE requires TLS mode = "files" and valid keepalive < idle timeout.
         assert!(Config::parse("quic = false\n[masque]\nenabled = true").is_err());
+        assert!(
+            Config::parse(
+                "hostname = \"relay.example.com\"\n[tls]\nmode = \"letsencrypt\"\ncontact = \"a@b\"\n[masque]\nenabled = true"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "hostname = \"127.0.0.1\"\n[tls]\nmode = \"files\"\ncert = \"/tmp/c\"\nkey = \"/tmp/k\"\n[masque]\nenabled = true\nkeep_alive_secs = 0"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "hostname = \"127.0.0.1\"\n[tls]\nmode = \"files\"\ncert = \"/tmp/c\"\nkey = \"/tmp/k\"\n[masque]\nenabled = true\nidle_timeout_secs = 10\nkeep_alive_secs = 10"
+            )
+            .is_err()
+        );
+        // Directory requires at least one public key when enabled.
+        assert!(Config::parse("quic = false\n[directory]\nenabled = true").is_err());
         // Tokens require at least one public key when enabled.
         assert!(Config::parse("quic = false\n[tokens]\nenabled = true").is_err());
         // Rendezvous rejects oversized wait/payload limits.
