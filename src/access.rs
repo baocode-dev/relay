@@ -17,6 +17,11 @@ use iroh_metrics::{Counter, Gauge, MetricsGroup};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    directory::unix_now,
+    token::{TokenError, TokenVerifier},
+};
+
 /// The built-in tier name tracked separately in Prometheus gauges.
 pub const STANDARD_TIER: &str = "standard";
 
@@ -34,12 +39,33 @@ pub enum Decision {
     Allow(String),
     Banned,
     NotEntitled,
+    TokenDenied(TokenError),
 }
 
 impl Rules {
     pub fn decide(&self, id: &EndpointId) -> Decision {
+        self.decide_with_token(id, None, None, 0)
+    }
+
+    /// Evaluates admission with strict deny-first ordering:
+    /// 1. Ban list (`banned.txt` / remote bans) always wins even over a valid token.
+    /// 2. If a Bearer token is presented and a verifier is configured, it must pass.
+    /// 3. Otherwise falls back to local/remote entitlements and `default_tier`.
+    pub fn decide_with_token(
+        &self,
+        id: &EndpointId,
+        token: Option<&str>,
+        verifier: Option<&TokenVerifier>,
+        now: u64,
+    ) -> Decision {
         if self.banned.contains_key(id) {
             return Decision::Banned;
+        }
+        if let (Some(token), Some(verifier)) = (token, verifier) {
+            return match verifier.verify(token, id, now) {
+                Ok(claims) => Decision::Allow(claims.tier),
+                Err(err) => Decision::TokenDenied(err),
+            };
         }
         match self.entitled.get(id).or(self.default_tier.as_ref()) {
             Some(tier) => Decision::Allow(tier.clone()),
@@ -131,6 +157,10 @@ pub struct GateMetrics {
     pub reload_errors: Counter,
     /// Asks of the entitlements URL that failed (the cache stands).
     pub fetch_errors: Counter,
+    /// Connections admitted via a verified stateless Bearer token.
+    pub token_verified: Counter,
+    /// Connections denied due to an invalid or expired Bearer token.
+    pub token_denied: Counter,
 }
 
 /// The relay's [AccessControl].
@@ -151,6 +181,8 @@ struct GateInner {
     /// Set during graceful shutdown so new connections fail fast and shift to
     /// another relay.
     draining: AtomicBool,
+    /// Optional offline verifier for stateless `bcr1` Bearer tokens.
+    token_verifier: RwLock<Option<Arc<TokenVerifier>>>,
     metrics: Arc<GateMetrics>,
 }
 
@@ -177,8 +209,59 @@ impl Gate {
             connected_other: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
+            token_verifier: RwLock::new(None),
             metrics: Arc::default(),
         }))
+    }
+
+    /// Configures or clears the stateless Bearer token verifier.
+    pub fn set_token_verifier(&self, verifier: Option<Arc<TokenVerifier>>) {
+        *self
+            .0
+            .token_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = verifier;
+    }
+
+    /// Evaluates admission for a non-HTTP peer (e.g. MASQUE QUIC Datagram
+    /// relay) using the exact same deny-first rules and token verifier.
+    pub fn decide_peer(
+        &self,
+        id: &EndpointId,
+        token: Option<&str>,
+    ) -> Result<String, &'static str> {
+        if self.is_draining() {
+            self.0.metrics.denied_draining.inc();
+            return Err("draining");
+        }
+        let verifier = self
+            .0
+            .token_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
+        match rules.decide_with_token(id, token, verifier.as_deref(), unix_now()) {
+            Decision::Allow(tier) => {
+                if token.is_some() && verifier.is_some() {
+                    self.0.metrics.token_verified.inc();
+                }
+                self.0.metrics.admitted.inc();
+                Ok(tier)
+            }
+            Decision::Banned => {
+                self.0.metrics.denied_banned.inc();
+                Err("banned")
+            }
+            Decision::NotEntitled => {
+                self.0.metrics.denied_unentitled.inc();
+                Err("not entitled")
+            }
+            Decision::TokenDenied(_) => {
+                self.0.metrics.token_denied.inc();
+                Err("invalid token")
+            }
+        }
     }
 
     pub fn metrics(&self) -> Arc<GateMetrics> {
@@ -327,9 +410,19 @@ impl AccessControl for Gate {
             };
         }
         let id = request.endpoint_id();
+        let token = request.auth_token();
+        let verifier = self
+            .0
+            .token_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
-        match rules.decide(&id) {
+        match rules.decide_with_token(&id, token.as_deref(), verifier.as_deref(), unix_now()) {
             Decision::Allow(tier) => {
+                if token.is_some() && verifier.is_some() {
+                    self.0.metrics.token_verified.inc();
+                }
                 self.0.metrics.admitted.inc();
                 self.record_connect(id, ConnId::Real(request.connection_id()), tier);
                 Access::Allow
@@ -344,6 +437,12 @@ impl AccessControl for Gate {
                 self.0.metrics.denied_unentitled.inc();
                 Access::Deny {
                     reason: Some("not entitled".into()),
+                }
+            }
+            Decision::TokenDenied(_) => {
+                self.0.metrics.token_denied.inc();
+                Access::Deny {
+                    reason: Some("invalid token".into()),
                 }
             }
         }
@@ -374,6 +473,66 @@ mod tests {
         assert!(matches!(rules.decide(&id(2)), Decision::Allow(t) if t == "standard"));
         rules.default_tier = None;
         assert!(matches!(rules.decide(&id(2)), Decision::NotEntitled));
+    }
+
+    #[test]
+    fn banned_always_beats_valid_bearer_token() {
+        use crate::token::{TokenClaims, issue_token};
+
+        let issuer = iroh_base::SecretKey::from_bytes(&[42u8; 32]);
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), issuer.public());
+        let verifier = TokenVerifier::new(keys, 60, Some("ap-east".into()));
+        let now = 1_766_900_000;
+        let banned_id = id(1);
+        let ok_id = id(2);
+
+        let token_for = |ep: EndpointId, exp: u64| {
+            issue_token(
+                &TokenClaims {
+                    v: 1,
+                    kid: "k1".into(),
+                    endpoint_id: ep.to_string(),
+                    tier: "pro".into(),
+                    iat: now - 10,
+                    exp,
+                    jti: "j1".into(),
+                    regions: vec!["ap-east".into()],
+                    bps: None,
+                    burst: None,
+                },
+                &issuer,
+            )
+            .unwrap()
+        };
+
+        let mut rules = Rules {
+            default_tier: None,
+            ..Rules::default()
+        };
+        rules.banned.insert(banned_id, "abuse".into());
+
+        // Even with a fresh, validly signed token, a banned device is denied.
+        let valid_banned = token_for(banned_id, now + 300);
+        assert!(matches!(
+            rules.decide_with_token(&banned_id, Some(&valid_banned), Some(&verifier), now),
+            Decision::Banned
+        ));
+
+        // An unbanned device with a valid token is allowed with the token tier.
+        let valid_ok = token_for(ok_id, now + 300);
+        assert!(matches!(
+            rules.decide_with_token(&ok_id, Some(&valid_ok), Some(&verifier), now),
+            Decision::Allow(tier) if tier == "pro"
+        ));
+
+        // An expired token is rejected even if default_tier would otherwise allow.
+        rules.default_tier = Some("standard".into());
+        let expired_ok = token_for(ok_id, now - 120);
+        assert!(matches!(
+            rules.decide_with_token(&ok_id, Some(&expired_ok), Some(&verifier), now),
+            Decision::TokenDenied(TokenError::Expired)
+        ));
     }
 
     #[test]

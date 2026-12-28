@@ -181,3 +181,49 @@ docker run --rm --privileged -v "$PWD":/src -w /src rust:1-bookworm bash -c \
   'apt-get update -qq && apt-get install -y -qq iproute2 iptables conntrack openssl curl >/dev/null &&
    update-alternatives --set iptables /usr/sbin/iptables-legacy; bash tests/netbench/run.sh'
 ```
+
+## Protocol v3 / M3 可选扩展配置
+
+以下 4 个扩展段在 `relay.toml` 中全部**默认关闭**，不影响既有部署（完整设计见 [relay-evolution-v3.md](relay-evolution-v3.md)）。
+
+### 1. `/v1/rendezvous` 加密短码信箱（`[rendezvous]`）
+
+纯内存、零落盘、读完即焚（burn-on-read）的临时密文信箱，用于跨网配对引导：
+
+- `PUT /v1/rendezvous?slot=<32位小写hex>`：上限 4096 B、TTL 180 s，返回 `201 Created`（带 `Expires`）；覆盖返回 `409 Conflict`；超长返回 `413`；限流/冷却返回 `429`；满槽返回 `503`。
+- `GET /v1/rendezvous?slot=<32位小写hex>&wait=<0..30>`：支持最长 30 s 长轮询等待写入；命中即原子销毁返回 `200 OK`，未命中/超时返回 `404`。
+- `DELETE /v1/rendezvous?slot=<32位小写hex>`：幂等销毁槽位，返回 `204 No Content`。
+- 内置按来源 IP 滑窗限流、连续 3 次同槽位错误冷却/销毁保护，且**不在任何日志或指标中输出 `slot`、请求体或客户端 IP**。
+
+### 2. 签名多区域中继目录（`[directory]`）
+
+开启后通过 `GET /v1/relays` 输出经过 Ed25519 签名的多区域目录 JSON（`version` / `issued_at` / `expires_at` / `relays[]` / `signature`）：
+
+- 将 `[directory].bind` 与 `[rendezvous].bind` 设为同一地址即可复用单个 HTTP 监听端口（适合放在反向代理 `/v1/*` 后）。
+- 支持定时热加载；验签失败或 `version` 回滚时自动保留上一份合法快照。
+
+### 3. 无状态短时 Bearer 令牌（`[tokens]`）
+
+开启后支持 `bcr1.<base64url(payload)>.<base64url(ed25519_sig)>` 离线验签（绑定 `endpoint_id`、`tier`、`exp`、`jti`，支持 `kid` 轮换、`clock_skew_secs` 时钟偏斜容忍与可选 `region` 限制）。
+
+- 准入顺序严格 **deny-first**：本地/远端封禁名单（`banned.txt`）始终优先于任何有效令牌。
+- 携带无效或过期令牌会被明确拒绝，不会静默回落到 `default_tier`；未携带令牌时仍兼容既有 `entitlements` / `default_tier` 流程。
+
+### 4. UDP/QUIC Datagram 中继数据面（`[masque]`）
+
+开启后复用 `[tls]`（`mode = "files"`）证书与 `Gate` 准入控制，在独立 UDP 端口（默认 `[::]:4433`，启用后记得在防火墙放行）提供不可靠 QUIC Datagram 转发（`[4B alias][payload]`），消除丢包链路上的 TCP-over-TCP 塌缩。
+
+- 严格鉴权隔离：客户端必须先在控制流完成 Ed25519 挑战-响应认证（及可选 Bearer 令牌）并注册 4 B 短 alias，未认证、未知目标、被封禁或超 MTU（默认载荷上限 `1200` B）的帧一律安全丢弃。
+- 封禁名单热重载时会自动断开对应对端的 MASQUE 会话。
+
+### 新增零身份指标
+
+| 指标 | 说明 |
+|---|---|
+| `rendezvous_slots_active` | 当前内存中的活跃 rendezvous 槽位数 |
+| `rendezvous_put_total` / `rendezvous_get_hit_total` / `rendezvous_get_miss_total` | rendezvous 写入、命中与未命中计数 |
+| `rendezvous_expired_total` / `rendezvous_rate_limited_total` | 过期回收与限流/滥用拦截计数 |
+| `baocode_relay_token_verified_total` / `baocode_relay_token_denied_total` | Bearer 令牌验签通过与拒绝计数 |
+| `baocode_relay_masque_sessions` | 当前活跃 QUIC Datagram 中继会话数 |
+| `baocode_relay_datagram_forwarded_total` / `baocode_relay_datagram_bytes_forwarded_total` | 已转发数据报数量与载荷字节数 |
+| `baocode_relay_datagram_dropped_total` / `baocode_relay_masque_auth_denied_total` | 丢弃数据报与鉴权拒绝计数 |
