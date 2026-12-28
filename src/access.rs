@@ -154,10 +154,17 @@ struct GateInner {
     metrics: Arc<GateMetrics>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnId {
+    Real(ConnectionId),
+    #[cfg(test)]
+    Test(u64),
+}
+
 #[derive(Debug)]
 struct Connected {
     tier: String,
-    connections: Vec<ConnectionId>,
+    connections: Vec<ConnId>,
 }
 
 impl Gate {
@@ -260,7 +267,7 @@ impl Gate {
         }
     }
 
-    fn record_connect(&self, id: EndpointId, connection_id: ConnectionId, tier: String) {
+    fn record_connect(&self, id: EndpointId, connection_id: ConnId, tier: String) {
         let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
         match connected.entry(id) {
             Entry::Vacant(slot) => {
@@ -290,7 +297,7 @@ impl Gate {
         }
     }
 
-    fn record_disconnect(&self, id: EndpointId, connection: ConnectionId) {
+    fn record_disconnect(&self, id: EndpointId, connection: ConnId) {
         let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = connected.get_mut(&id) {
             let before = entry.connections.len();
@@ -324,7 +331,7 @@ impl AccessControl for Gate {
         match rules.decide(&id) {
             Decision::Allow(tier) => {
                 self.0.metrics.admitted.inc();
-                self.record_connect(id, request.connection_id(), tier);
+                self.record_connect(id, ConnId::Real(request.connection_id()), tier);
                 Access::Allow
             }
             Decision::Banned => {
@@ -343,7 +350,7 @@ impl AccessControl for Gate {
     }
 
     fn on_disconnect(&self, id: EndpointId, connection: ConnectionId) {
-        self.record_disconnect(id, connection);
+        self.record_disconnect(id, ConnId::Real(connection));
     }
 }
 
@@ -447,5 +454,58 @@ mod tests {
         gate.set_draining(false);
         assert!(!gate.is_draining());
         assert_eq!(gate.metrics().draining.get(), 0);
+    }
+
+    #[test]
+    fn record_connect_and_disconnect_handle_multi_conn_and_duplicates() {
+        let gate = Gate::new(Rules::default());
+        let a = id(1);
+        let b = id(2);
+
+        // Two distinct connections for the same device count as 1 device, 2 live conns.
+        gate.record_connect(a, ConnId::Test(1), "standard".into());
+        gate.record_connect(a, ConnId::Test(1), "standard".into()); // duplicate conn id
+        gate.record_connect(a, ConnId::Test(2), "pro".into()); // tier switch to other
+        assert_eq!(gate.connected(), 1);
+        assert_eq!(gate.active_connections(), 2);
+        assert_eq!(gate.connected_standard(), 0);
+        assert_eq!(gate.connected_other(), 1);
+
+        // Second device in standard tier.
+        gate.record_connect(b, ConnId::Test(3), "standard".into());
+        assert_eq!(gate.connected(), 2);
+        assert_eq!(gate.active_connections(), 3);
+        assert_eq!(gate.connected_standard(), 1);
+        assert_eq!(gate.connected_other(), 1);
+
+        // Unknown / duplicate disconnects are no-ops without underflow.
+        gate.record_disconnect(a, ConnId::Test(99));
+        assert_eq!(gate.connected(), 2);
+        assert_eq!(gate.active_connections(), 3);
+        assert_eq!(gate.metrics().disconnected.get(), 0);
+
+        // Removing one of A's two connections keeps A connected.
+        gate.record_disconnect(a, ConnId::Test(1));
+        gate.record_disconnect(a, ConnId::Test(1)); // duplicate disconnect
+        assert_eq!(gate.connected(), 2);
+        assert_eq!(gate.active_connections(), 2);
+        assert_eq!(gate.connected_other(), 1);
+        assert_eq!(gate.metrics().disconnected.get(), 1);
+
+        // Removing A's last connection decrements connected_other and connected_total.
+        gate.record_disconnect(a, ConnId::Test(2));
+        assert_eq!(gate.connected(), 1);
+        assert_eq!(gate.active_connections(), 1);
+        assert_eq!(gate.connected_standard(), 1);
+        assert_eq!(gate.connected_other(), 0);
+        assert_eq!(gate.metrics().disconnected.get(), 2);
+
+        // Removing B leaves everything cleanly at zero.
+        gate.record_disconnect(b, ConnId::Test(3));
+        assert_eq!(gate.connected(), 0);
+        assert_eq!(gate.active_connections(), 0);
+        assert_eq!(gate.connected_standard(), 0);
+        assert_eq!(gate.connected_other(), 0);
+        assert_eq!(gate.metrics().disconnected.get(), 3);
     }
 }

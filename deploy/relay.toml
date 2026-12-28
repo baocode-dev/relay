@@ -34,9 +34,11 @@ dir = "/var/lib/baocode-relay/certs"
 
 # Seconds to keep draining (refusing new connections while letting connected
 # devices finish or migrate away) after SIGTERM before closing the server.
-# Note: active Restarting frame broadcast requires the planned M3 iroh-relay
-# patch; see docs/operations.md and docs/relay-evolution-v3.md.
-shutdown_drain_secs = 5
+# Defaults to 0 because iroh-relay 1.4.1 cannot broadcast Restarting frames yet
+# and single-relay deployments would otherwise incur extra outage plus client
+# exponential backoff on restart. Enable once the M3 Restarting patch lands;
+# see docs/operations.md and docs/relay-evolution-v3.md.
+shutdown_drain_secs = 0
 
 # What each connection may send the relay. A device has one connection
 # per relay and talks to one other, so this holds both directions.

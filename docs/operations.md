@@ -91,9 +91,9 @@
 | `denied_banned_total` / `denied_unentitled_total` | 拒绝的连接数（被封 / 没有权益） |
 | `kicked_total` | 规则变化后踢掉的设备数 |
 | `connected` / `connected_standard` / `connected_other` | 当前在线设备数（总数 / 按档位） |
-| `active_connections` | Live WebSocket connections (may briefly exceed unique device count during reconnect) |
-| `disconnected_total` | Tracked connections closed |
-| `draining` / `denied_draining_total` | `1` while draining on shutdown / connections refused due to draining |
+| `active_connections` | 当前活跃 WebSocket 连接数（重连切换期间可能短暂大于在线设备数） |
+| `disconnected_total` | 已关闭的受跟踪连接数 |
+| `draining` / `denied_draining_total` | 优雅排空期间为 `1` / 因排空拒绝的新连接数 |
 | `reloads_total` / `reload_errors_total` / `fetch_errors_total` | 规则重载、出错、远端拉取失败的次数 |
 
 iroh-relay 自带的（前缀 `relayserver_`）：`bytes_sent`、`bytes_recv`、`bytes_rx_ratelimited_total`、`conns_rx_ratelimited_total`、`accepts`、`disconnects` 等。
@@ -140,41 +140,41 @@ while sleep 30; do echo "$(date +%T) $(ps -o rss=,%cpu= -C baocode-relay)"; done
 - 出站限速：不需要单独做。设备是一对一通信的，中继发给 A 的每个字节，都是 B 发给中继、已经限过速的入站流量。
 - 连接数上限（`accept_conn_limit`）：iroh-relay 还没有实现，需要的话在防火墙上做（`iptables -m connlimit`）。
 
-## Linux Kernel Tuning (Weak Networks)
+## Linux 内核弱网调优
 
-`deploy/install.sh` writes `/etc/sysctl.d/90-baocode-relay.conf` with both QUIC UDP buffer sizes and TCP tuning for WebSocket relay connections under lossy/high-RTT mobile links:
+`deploy/install.sh` 会写入 `/etc/sysctl.d/90-baocode-relay.conf`，配置 QUIC UDP 缓冲区上限及面向弱网/高 RTT 移动网络的 TCP 参数：
 
-| sysctl | Value | Why |
+| sysctl | 值 | 作用 |
 |---|---|---|
-| `net.core.rmem_max` / `wmem_max` | `7500000` | Allows QUIC/UDP address discovery buffers to grow without drops |
-| `net.core.default_qdisc` | `fq` | Fair queueing required for BBR pacing |
-| `net.ipv4.tcp_congestion_control` | `bbr` | Sustains throughput under packet loss and high RTT compared to CUBIC |
-| `net.ipv4.tcp_slow_start_after_idle` | `0` | Prevents idle long-lived WebSocket connections from collapsing `cwnd` back to initial window |
-| `net.ipv4.tcp_notsent_lowat` | `131072` | Caps unsent kernel TCP buffer per socket (128 KiB) to reduce head-of-line tail latency |
+| `net.core.rmem_max` / `wmem_max` | `7500000` | 放宽 QUIC/UDP 地址发现缓冲区上限，减少丢包 |
+| `net.ipv4.tcp_slow_start_after_idle` | `0` | 避免空闲长连接重新触发慢启动、`cwnd` 跌回初始窗口 |
+| `net.ipv4.tcp_notsent_lowat` | `131072` | 限制单个 socket 未发送内核缓冲（128 KiB），降低队头尾延迟 |
+| `net.core.default_qdisc` | `fq` | BBR 步调控制所需的公平队列（仅在内核支持 `bbr` 时写入） |
+| `net.ipv4.tcp_congestion_control` | `bbr` | 在丢包与高 RTT 下比 CUBIC 更稳（仅在内核支持 `bbr` 时写入） |
 
-`install.sh` attempts `modprobe tcp_bbr` before applying `sysctl --system` so minimal VPS kernels load BBR when available. For Docker deployments, apply these sysctls on the host machine (containers cannot change host-wide networking sysctls).
+`install.sh` 会先尝试 `modprobe tcp_bbr` 并检测 `/proc/sys/net/ipv4/tcp_available_congestion_control` 是否包含 `bbr`：支持时才写入 `fq`/`bbr` 并登记 `/etc/modules-load.d/baocode-relay.conf` 持久化加载；不支持时明确告警并跳过，避免破坏重启后的 `systemd-sysctl.service`。应用后脚本会打印实际生效的 `tcp_congestion_control` 和 `default_qdisc`。Docker 部署请在宿主机设置这些 sysctl（容器无法修改宿主机级网络参数）。
 
-## Graceful Drain on `SIGTERM`
+## `SIGTERM` 优雅排空
 
-On `SIGTERM` (or `SIGINT`), `baocode-relay`:
+收到 `SIGTERM`（或 `SIGINT`）时，`baocode-relay` 会：
 
-1. Sets the lock-free draining flag (`baocode_relay_draining = 1`) and refuses new connections with reason `"draining"` (`baocode_relay_denied_draining_total`).
-2. Waits up to `shutdown_drain_secs` (default `0` in code, `5` in `deploy/relay.toml`) for connected devices to leave, exiting early when `connected == 0` or a second signal arrives.
-3. Stops background reload/fetch tasks and shuts down `iroh-relay`.
+1. 将无锁排空标记置位（`baocode_relay_draining = 1`），以 `"draining"` 拒绝新连接并计入 `baocode_relay_denied_draining_total`。
+2. 按 `shutdown_drain_secs`（代码与 `deploy/relay.toml` 默认均为 `0`）等待已有设备断开；当 `connected == 0` 或收到第二次信号时立即结束等待。
+3. 停止后台重载/拉取任务并关闭 `iroh-relay`。
 
-Note: `iroh-relay 1.4.1` does not expose an API to broadcast `RelayToClientMsg::Restarting` or override `/healthz` with a draining status code; those patches and the full M3 roadmap (multi-region signed directory, stateless Bearer tokens, `/v1/rendezvous` AEAD mailbox, RFC 9298 MASQUE UDP-over-QUIC relay) are documented in [relay-evolution-v3.md](relay-evolution-v3.md).
+**为何默认保持 `shutdown_drain_secs = 0`：** `iroh-relay 1.4.1` 暂未暴露主动广播 `RelayToClientMsg::Restarting` 或覆盖 `/healthz` 返回排空状态的接口；在单区单中继部署下开启等待只会凭空多出数秒不可用，并诱发客户端重连退避。等 M3 补齐 `Restarting` 广播补丁后再按需开启（详见 [relay-evolution-v3.md](relay-evolution-v3.md)）。
 
-## Weak-Network Benchmark (`tests/netbench/run.sh`)
+## 弱网基准台架（`tests/netbench/run.sh`）
 
-To measure relayed throughput and latency under a realistic weak-network profile (500 ms RTT ± 80 ms jitter, 2% packet loss, 1 Mbps `tbf` rate cap) on Linux as root:
+在 Linux root 环境下复现弱网画像（A↔B 往返 4 跳总计 500 ms RTT ± 80 ms 抖动、2% 丢包，每条出口 `tbf` 1 Mbps 限速；同时在客户端→中继和**中继→客户端**双方向施加整形，真实压到中继发送端 BBR/FQ/`tcp_notsent_lowat`）：
 
 ```sh
 sudo tests/netbench/run.sh
-# Optional A/B baseline + custom parameters:
+# 可选：先跑无损伤基线再对比弱网，并自定义并发与时长
 NETBENCH_BASELINE=1 NETBENCH_PAIRS=4 NETBENCH_MINUTES=2 sudo tests/netbench/run.sh
 ```
 
-On macOS or non-root environments without `ip netns` / `tc`, the script prints a clear skip reason and exits `0`. Run it inside a privileged Linux container to reproduce CI conditions:
+脚本会直接把自签 CA 传给 `examples/soak`（第 4 个参数 `[ca.pem]`，也可通过环境变量 `BAOCODE_RELAY_CA` 传入），且 `peer` 或 `soak` 任一失败都会以非 0 退出码报错。在 macOS 或缺少 `ip netns` / `tc` / root 的环境会打印 `SKIPPED` 原因并以 0 退出。可在特权 Linux 容器中运行：
 
 ```sh
 docker run --rm --privileged -v "$PWD":/src -w /src rust:1-bookworm bash -c \

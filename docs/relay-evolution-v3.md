@@ -21,7 +21,7 @@ This document captures the architecture decisions for evolving `baocode-relay` f
 
 ## 1. Multi-Region Dynamic Directory
 
-Hardcoding relay URLs inside client builds makes regional failover, capacity expansion, and node retirement slow and error-prone. Clients should consume a signed JSON manifest (for example `GET https://baocode.dev/v1/relays`) and fall back to the bundled list only during first offline bootstrap.
+Hardcoding relay URLs inside client builds makes regional failover, capacity expansion, and node retirement slow and error-prone. Clients should consume a signed JSON manifest (for example `GET https://api.example.com/v1/relays`) and fall back to the bundled list only during first offline bootstrap.
 
 ### Manifest Format
 
@@ -34,9 +34,9 @@ Hardcoding relay URLs inside client builds makes regional failover, capacity exp
   "key_id": "relay-dir-2026-01",
   "relays": [
     {
-      "id": "hk1",
+      "id": "ap1",
       "region": "ap-east",
-      "url": "https://relay-hk1.baocode.dev",
+      "url": "https://relay-ap1.example.com",
       "quic_port": 7842,
       "masque_port": 443,
       "status": "active",
@@ -44,9 +44,9 @@ Hardcoding relay URLs inside client builds makes regional failover, capacity exp
       "capabilities": ["wss", "qad", "masque_udp", "rendezvous"]
     },
     {
-      "id": "sg1",
+      "id": "ap2",
       "region": "ap-southeast",
-      "url": "https://relay-sg1.baocode.dev",
+      "url": "https://relay-ap2.example.com",
       "quic_port": 7842,
       "masque_port": 443,
       "status": "draining",
@@ -56,7 +56,7 @@ Hardcoding relay URLs inside client builds makes regional failover, capacity exp
     {
       "id": "old1",
       "region": "us-west",
-      "url": "https://relay-old1.baocode.dev",
+      "url": "https://relay-old1.example.com",
       "status": "retired",
       "weight": 0,
       "capabilities": []
@@ -99,7 +99,7 @@ A compact URL-safe token of the form `bcr1.<base64url(payload)>.<base64url(ed255
 ```json
 {
   "v": 1,
-  "iss": "https://baocode.dev",
+  "iss": "https://example.com",
   "kid": "relay-auth-2026-01",
   "sub": "<64-hex EndpointId>",
   "tier": "pro",
@@ -134,28 +134,27 @@ To support cross-network desktop-to-desktop pairing ([#1130](https://github.com/
 
 ### Cryptographic Model
 
-- The initiating device generates a short human-enterable pairing code (e.g., 8 characters from Crockford Base32, ~40 bits of entropy) with a strict short TTL (default 180 s).
-- Both peers derive independent values via HKDF-SHA256 (or a memory-hard KDF / PAKE upgrade such as SPAKE2) from the normalized pairing code:
-  - `mailbox_id = base64url(HKDF(code, info="baocode/rendezvous/id/v1", len=16))`
-  - `mailbox_key = HKDF(code, info="baocode/rendezvous/key/v1", len=32)`
-- Clients seal their pairing envelope (public `EndpointId`, ephemeral nonce, candidate relay list, optional display label) with **XChaCha20-Poly1305** (or AES-256-GCM) using a fresh random nonce and AAD = `"baocode/rendezvous/v1" || mailbox_id || slot`.
-- The relay sees only the opaque `mailbox_id`, the slot index (`0` = initiator, `1` = responder), ciphertext, and packet size. It cannot read, alter, or impersonate peer public keys.
+- The initiating device generates a short human-enterable pairing code (e.g., 8 characters from Crockford Base32, ~40 bits of entropy) with a strict TTL of **180 s**.
+- **Do not use a bare fast hash of a 40-bit code** as the lookup token or encryption key: a relay (or passive observer capturing the slot ID) could brute-force 40 bits offline. Instead, clients use a PAKE handshake (preferred: CPace / SPAKE2 over the mailbox) or Argon2id with an explicit salt/domain separator to derive the opaque 128-bit slot identifier (`slot`, 32 lowercase hex characters) and ephemeral AEAD key.
+- Clients seal their pairing envelope (public `EndpointId`, ephemeral nonce, candidate relay list, optional display label) with **XChaCha20-Poly1305** using a fresh random nonce and AAD bound to `"baocode/rendezvous/v1" || slot`.
+- The relay sees only the opaque `slot`, ciphertext, and payload length. It cannot passively read payloads in normal operation, **but anti-MITM security MUST NOT rely on the 40-bit short code alone** — see mandatory dual-end SAS verification below.
 
 ### HTTP API
 
+This contract aligns with the Protocol v3 specification in `baocode`:
+
 | Method | Path | Behavior |
 |---|---|---|
-| `PUT` | `/v1/rendezvous/{mailbox_id}?slot=0` | Stores sealed initiator payload (`Content-Type: application/octet-stream`, max 4096 bytes). Returns `201 Created` with `Expires` header. Rejects overwrite (`409 Conflict`). |
-| `GET` | `/v1/rendezvous/{mailbox_id}?slot=0&wait=30` | Fetches sealed initiator payload (optional long-poll up to 30 s). Returns `200 OK` with raw ciphertext, `404 Not Found` if absent/expired. |
-| `PUT` | `/v1/rendezvous/{mailbox_id}?slot=1` | Stores sealed responder payload (max 4096 bytes). Single-write, no overwrite. |
-| `GET` | `/v1/rendezvous/{mailbox_id}?slot=1&wait=30` | Initiator retrieves responder payload. Mailbox is **immediately erased from memory** once both slots have been read (burn-on-read) or when TTL elapses. |
+| `PUT` | `/v1/rendezvous?slot=<hex>` | Stores sealed payload (`Content-Type: application/octet-stream`, max 4096 bytes, TTL **180 s**). Returns `201 Created` with `Expires` header. Rejects overwrite (`409 Conflict`). |
+| `GET` | `/v1/rendezvous?slot=<hex>&wait=30` | Fetches sealed payload (optional long-poll up to 30 s). Returns `200 OK` with raw ciphertext, `404 Not Found` if absent/expired. Single-use **burn-on-read** removes the slot once retrieved. |
+| `DELETE` | `/v1/rendezvous?slot=<hex>` | Explicitly wipes an active slot (used on cancel, timeout, or 3-error burn). Returns `204 No Content`. |
 
 ### Limits, Eviction, and Abuse Protection
 
-- **RAM only:** Never persisted to disk; never logged (suppress request path parameters and client IPs at `info`/`debug` level).
-- **Bounded memory:** Hard cap on total live mailboxes (e.g., 10,000 entries ≈ ≤ 90 MiB worst-case with 4 KiB × 2 slots plus overhead); evict oldest expiring entries when full.
-- **Strict rate limits:** Per-IP token bucket for `PUT` and `GET` (especially `404` misses) to make online brute-forcing of an 8-character code infeasible within the 180 s TTL.
-- **Mandatory dual-end confirmation:** Because a short code alone has limited entropy, the mailbox is strictly a **key-exchange bootstrap**. Both peers MUST compute a symmetric Short Authentication String (SAS) from lexicographically sorted `(EndpointId_A, EndpointId_B, nonce_A, nonce_B)` and require explicit human approval before trusting the peer.
+- **RAM only:** Never persisted to disk; never logged (suppress query parameters and client IPs at `info`/`debug` level).
+- **Bounded memory:** Hard cap on total live slots (e.g., 10,000 entries ≈ ≤ 50 MiB worst-case with 4 KiB per slot plus overhead); evict oldest expiring entries when full.
+- **Strict rate limits and 3-error burn:** Per-IP token bucket for `PUT`/`GET` (especially `404` misses) and client-side abort after 3 failed decryption/handshake attempts.
+- **Mandatory dual-end 6-digit SAS verification:** Because a short pairing code has limited entropy against an active or malicious relay, the mailbox is strictly a **bootstrap channel**. Both peers MUST compute a symmetric 6-digit Short Authentication String (SAS) from lexicographically sorted `(EndpointId_A, EndpointId_B, nonce_A, nonce_B)` and require explicit human approval on both devices before trusting the peer.
 
 ---
 
@@ -232,8 +231,8 @@ All new metrics follow the existing zero-identity rule (counters and gauges only
 
 ### Verification Gate
 
-Before enabling M3 changes in production, run `tests/netbench/run.sh` (500 ms RTT ± 80 ms jitter, 2% packet loss, 1 Mbps rate cap) and verify:
+Before enabling M3 changes in production, run both `tests/nat/run.sh` and `tests/netbench/run.sh` (4-hop A↔B 500 ms RTT ± 80 ms jitter, 2% packet loss, 1 Mbps egress `tbf` rate cap on both uplink and downlink) and verify:
 
-1. WSS fallback remains green across `easy`, `hard`, and `no-udp` NAT profiles.
-2. UDP/QUIC Datagram relay eliminates head-of-line stalls and improves bulk throughput and tail echo latency significantly over WSS under the same impaired `tc netem` profile.
-3. Rolling restart with drain causes zero unhandled errors on dual-relay clients as traffic shifts away from the draining node.
+1. `tests/nat/run.sh` stays green across `easy`, `hard`, and `no-udp` NAT profiles.
+2. In `tests/netbench/run.sh` (`no-udp` relay-forced profile), UDP/QUIC Datagram relay eliminates head-of-line stalls and improves bulk throughput and tail echo latency significantly over WSS under the same bidirectional `tc netem` profile.
+3. Rolling restart with drain (enabled via `shutdown_drain_secs > 0` once `Restarting` broadcast lands) causes zero unhandled errors on dual-relay clients as traffic shifts away from the draining node.
