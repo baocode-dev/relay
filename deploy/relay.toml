@@ -68,3 +68,50 @@ banned = "/etc/baocode-relay/banned.txt"
 cache = "/var/lib/baocode-relay/entitlements.cache.json"
 reload_secs = 5
 refresh_secs = 300
+
+# Optional Protocol v3 / M3 services (all disabled by default for 100%
+# backward compatibility with existing deployments; see docs/operations.md
+# and docs/relay-evolution-v3.md).
+
+# RAM-only encrypted short-code mailbox: PUT/GET/DELETE /v1/rendezvous?slot=<32-hex>
+# [rendezvous]
+# enabled = false
+# bind = "127.0.0.1:3341"
+# max_slots = 10000
+# max_payload_bytes = 4096
+# ttl_secs = 180
+# max_wait_secs = 30
+# rate_limit_per_ip_per_min = 60
+# slot_abuse_threshold = 3
+# slot_cooldown_secs = 60
+
+# Ed25519-signed multi-region relay directory: GET /v1/relays
+# Setting bind equal to [rendezvous].bind shares a single HTTP listener.
+# [directory]
+# enabled = false
+# bind = "127.0.0.1:3341"
+# file = "/etc/baocode-relay/relays.json"
+# min_version = 0
+# reload_secs = 30
+# allow_expired = false
+# [directory.public_keys]
+# dir-2026-01 = "<64-hex Ed25519 public key>"
+
+# Stateless short-lived Ed25519 Bearer tokens (bcr1.<payload>.<sig>).
+# Ban lists (banned.txt / remote bans) always take precedence (deny-first).
+# [tokens]
+# enabled = false
+# clock_skew_secs = 60
+# region = "ap-east"
+# [tokens.public_keys]
+# relay-auth-2026-01 = "<64-hex Ed25519 public key>"
+
+# UDP/QUIC Datagram relay plane (requires [tls] mode = "files").
+# Authenticated peers forward unreliable datagrams by 4-byte alias.
+# [masque]
+# enabled = false
+# bind = "[::]:4433"
+# max_datagram_payload = 1200
+# max_sessions = 10000
+# idle_timeout_secs = 30
+# keep_alive_secs = 10

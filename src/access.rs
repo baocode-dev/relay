@@ -17,6 +17,11 @@ use iroh_metrics::{Counter, Gauge, MetricsGroup};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    directory::unix_now,
+    token::{TokenError, TokenVerifier},
+};
+
 /// The built-in tier name tracked separately in Prometheus gauges.
 pub const STANDARD_TIER: &str = "standard";
 
@@ -34,12 +39,33 @@ pub enum Decision {
     Allow(String),
     Banned,
     NotEntitled,
+    TokenDenied(TokenError),
 }
 
 impl Rules {
     pub fn decide(&self, id: &EndpointId) -> Decision {
+        self.decide_with_token(id, None, None, 0)
+    }
+
+    /// Evaluates admission with strict deny-first ordering:
+    /// 1. Ban list (`banned.txt` / remote bans) always wins even over a valid token.
+    /// 2. If a Bearer token is presented and a verifier is configured, it must pass.
+    /// 3. Otherwise falls back to local/remote entitlements and `default_tier`.
+    pub fn decide_with_token(
+        &self,
+        id: &EndpointId,
+        token: Option<&str>,
+        verifier: Option<&TokenVerifier>,
+        now: u64,
+    ) -> Decision {
         if self.banned.contains_key(id) {
             return Decision::Banned;
+        }
+        if let (Some(token), Some(verifier)) = (token, verifier) {
+            return match verifier.verify(token, id, now) {
+                Ok(claims) => Decision::Allow(claims.tier),
+                Err(err) => Decision::TokenDenied(err),
+            };
         }
         match self.entitled.get(id).or(self.default_tier.as_ref()) {
             Some(tier) => Decision::Allow(tier.clone()),
@@ -131,6 +157,10 @@ pub struct GateMetrics {
     pub reload_errors: Counter,
     /// Asks of the entitlements URL that failed (the cache stands).
     pub fetch_errors: Counter,
+    /// Connections admitted via a verified stateless Bearer token.
+    pub token_verified: Counter,
+    /// Connections denied due to an invalid or expired Bearer token.
+    pub token_denied: Counter,
 }
 
 /// The relay's [AccessControl].
@@ -151,6 +181,8 @@ struct GateInner {
     /// Set during graceful shutdown so new connections fail fast and shift to
     /// another relay.
     draining: AtomicBool,
+    /// Optional offline verifier for stateless `bcr1` Bearer tokens.
+    token_verifier: RwLock<Option<Arc<TokenVerifier>>>,
     metrics: Arc<GateMetrics>,
 }
 
@@ -161,10 +193,16 @@ enum ConnId {
     Test(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnAuth {
+    Entitlement,
+    Token { exp: u64 },
+}
+
 #[derive(Debug)]
 struct Connected {
     tier: String,
-    connections: Vec<ConnId>,
+    connections: Vec<(ConnId, ConnAuth)>,
 }
 
 impl Gate {
@@ -177,8 +215,114 @@ impl Gate {
             connected_other: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
+            token_verifier: RwLock::new(None),
             metrics: Arc::default(),
         }))
+    }
+
+    /// Configures or clears the stateless Bearer token verifier.
+    pub fn set_token_verifier(&self, verifier: Option<Arc<TokenVerifier>>) {
+        *self
+            .0
+            .token_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = verifier;
+    }
+
+    /// Zero-copy check for whether [id] is currently on the ban list.
+    pub fn is_banned(&self, id: &EndpointId) -> bool {
+        self.0
+            .rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .banned
+            .contains_key(id)
+    }
+
+    /// Configured Bearer token clock skew tolerance (0 when no verifier is set).
+    pub fn token_clock_skew_secs(&self) -> u64 {
+        self.0
+            .token_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|v| v.clock_skew_secs())
+            .unwrap_or(0)
+    }
+
+    /// Returns whether an already-connected peer (authenticated either via
+    /// entitlements or via a Bearer token expiring at `token_exp`) remains
+    /// admitted under the current rules and clock.
+    pub fn is_peer_admitted(&self, id: &EndpointId, token_exp: Option<u64>) -> bool {
+        let now = unix_now();
+        let skew = self.token_clock_skew_secs();
+        let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
+        if rules.banned.contains_key(id) {
+            return false;
+        }
+        if let Some(exp) = token_exp
+            && now <= exp.saturating_add(skew)
+        {
+            return true;
+        }
+        matches!(rules.decide(id), Decision::Allow(_))
+    }
+
+    /// Evaluates admission for a non-HTTP peer (e.g. MASQUE QUIC Datagram
+    /// relay) using the exact same deny-first rules and token verifier.
+    /// Returns `(tier, token_exp)` when admitted.
+    pub fn decide_peer(
+        &self,
+        id: &EndpointId,
+        token: Option<&str>,
+    ) -> Result<(String, Option<u64>), &'static str> {
+        if self.is_draining() {
+            self.0.metrics.denied_draining.inc();
+            return Err("draining");
+        }
+        let verifier = self
+            .0
+            .token_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let now = unix_now();
+        let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
+        if rules.banned.contains_key(id) {
+            self.0.metrics.denied_banned.inc();
+            return Err("banned");
+        }
+        if let (Some(token), Some(verifier)) = (token, verifier.as_deref()) {
+            return match verifier.verify(token, id, now) {
+                Ok(claims) => {
+                    self.0.metrics.token_verified.inc();
+                    self.0.metrics.admitted.inc();
+                    Ok((claims.tier, Some(claims.exp)))
+                }
+                Err(_) => {
+                    self.0.metrics.token_denied.inc();
+                    Err("invalid token")
+                }
+            };
+        }
+        match rules.decide(id) {
+            Decision::Allow(tier) => {
+                self.0.metrics.admitted.inc();
+                Ok((tier, None))
+            }
+            Decision::Banned => {
+                self.0.metrics.denied_banned.inc();
+                Err("banned")
+            }
+            Decision::NotEntitled => {
+                self.0.metrics.denied_unentitled.inc();
+                Err("not entitled")
+            }
+            Decision::TokenDenied(_) => {
+                self.0.metrics.token_denied.inc();
+                Err("invalid token")
+            }
+        }
     }
 
     pub fn metrics(&self) -> Arc<GateMetrics> {
@@ -207,17 +351,31 @@ impl Gate {
     }
 
     /// Puts [rules] in force; answers the connected devices they no longer
-    /// admit, for the caller to disconnect.
+    /// admit, for the caller to disconnect. Connections holding an unexpired
+    /// Bearer token are kept unless banned.
     pub fn set_rules(&self, rules: Rules) -> Vec<EndpointId> {
+        let now = unix_now();
+        let skew = self.token_clock_skew_secs();
         // Rules, then connected, as in on_connect: no one admitted by the
         // old rules goes unseen by the new.
         let mut current = self.0.rules.write().unwrap_or_else(|e| e.into_inner());
         let out: Vec<EndpointId> = {
             let connected = self.0.connected.read().unwrap_or_else(|e| e.into_inner());
             connected
-                .keys()
-                .filter(|id| !matches!(rules.decide(id), Decision::Allow(_)))
-                .copied()
+                .iter()
+                .filter(|(id, entry)| {
+                    if rules.banned.contains_key(*id) {
+                        return true;
+                    }
+                    let has_live_token = entry.connections.iter().any(|(_, auth)| {
+                        matches!(auth, ConnAuth::Token { exp } if now <= exp.saturating_add(skew))
+                    });
+                    if has_live_token {
+                        return false;
+                    }
+                    !matches!(rules.decide(id), Decision::Allow(_))
+                })
+                .map(|(id, _)| *id)
                 .collect()
         };
         *current = rules;
@@ -267,7 +425,7 @@ impl Gate {
         }
     }
 
-    fn record_connect(&self, id: EndpointId, connection_id: ConnId, tier: String) {
+    fn record_connect(&self, id: EndpointId, connection_id: ConnId, tier: String, auth: ConnAuth) {
         let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
         match connected.entry(id) {
             Entry::Vacant(slot) => {
@@ -278,7 +436,7 @@ impl Gate {
                 self.0.metrics.active_connections.inc();
                 slot.insert(Connected {
                     tier,
-                    connections: vec![connection_id],
+                    connections: vec![(connection_id, auth)],
                 });
             }
             Entry::Occupied(mut slot) => {
@@ -288,8 +446,14 @@ impl Gate {
                     self.inc_tier(&tier);
                 }
                 entry.tier = tier;
-                if !entry.connections.contains(&connection_id) {
-                    entry.connections.push(connection_id);
+                if let Some((_, existing_auth)) = entry
+                    .connections
+                    .iter_mut()
+                    .find(|(cid, _)| *cid == connection_id)
+                {
+                    *existing_auth = auth;
+                } else {
+                    entry.connections.push((connection_id, auth));
                     self.0.active_connections.fetch_add(1, Ordering::Relaxed);
                     self.0.metrics.active_connections.inc();
                 }
@@ -301,7 +465,7 @@ impl Gate {
         let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = connected.get_mut(&id) {
             let before = entry.connections.len();
-            entry.connections.retain(|c| *c != connection);
+            entry.connections.retain(|(c, _)| *c != connection);
             if entry.connections.len() < before {
                 self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
                 self.0.metrics.active_connections.dec();
@@ -327,26 +491,61 @@ impl AccessControl for Gate {
             };
         }
         let id = request.endpoint_id();
+        let token = request.auth_token();
+        let verifier = self
+            .0
+            .token_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let now = unix_now();
         let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
-        match rules.decide(&id) {
-            Decision::Allow(tier) => {
-                self.0.metrics.admitted.inc();
-                self.record_connect(id, ConnId::Real(request.connection_id()), tier);
-                Access::Allow
-            }
-            Decision::Banned => {
-                self.0.metrics.denied_banned.inc();
-                Access::Deny {
-                    reason: Some("banned".into()),
-                }
-            }
-            Decision::NotEntitled => {
-                self.0.metrics.denied_unentitled.inc();
-                Access::Deny {
-                    reason: Some("not entitled".into()),
-                }
-            }
+        if rules.banned.contains_key(&id) {
+            self.0.metrics.denied_banned.inc();
+            return Access::Deny {
+                reason: Some("banned".into()),
+            };
         }
+        let (tier, auth) =
+            if let (Some(token), Some(verifier)) = (token.as_deref(), verifier.as_deref()) {
+                match verifier.verify(token, &id, now) {
+                    Ok(claims) => {
+                        self.0.metrics.token_verified.inc();
+                        (claims.tier, ConnAuth::Token { exp: claims.exp })
+                    }
+                    Err(_) => {
+                        self.0.metrics.token_denied.inc();
+                        return Access::Deny {
+                            reason: Some("invalid token".into()),
+                        };
+                    }
+                }
+            } else {
+                match rules.decide(&id) {
+                    Decision::Allow(tier) => (tier, ConnAuth::Entitlement),
+                    Decision::Banned => {
+                        self.0.metrics.denied_banned.inc();
+                        return Access::Deny {
+                            reason: Some("banned".into()),
+                        };
+                    }
+                    Decision::NotEntitled => {
+                        self.0.metrics.denied_unentitled.inc();
+                        return Access::Deny {
+                            reason: Some("not entitled".into()),
+                        };
+                    }
+                    Decision::TokenDenied(_) => {
+                        self.0.metrics.token_denied.inc();
+                        return Access::Deny {
+                            reason: Some("invalid token".into()),
+                        };
+                    }
+                }
+            };
+        self.0.metrics.admitted.inc();
+        self.record_connect(id, ConnId::Real(request.connection_id()), tier, auth);
+        Access::Allow
     }
 
     fn on_disconnect(&self, id: EndpointId, connection: ConnectionId) {
@@ -374,6 +573,103 @@ mod tests {
         assert!(matches!(rules.decide(&id(2)), Decision::Allow(t) if t == "standard"));
         rules.default_tier = None;
         assert!(matches!(rules.decide(&id(2)), Decision::NotEntitled));
+    }
+
+    #[test]
+    fn banned_always_beats_valid_bearer_token() {
+        use crate::token::{TokenClaims, issue_token};
+
+        let issuer = iroh_base::SecretKey::from_bytes(&[42u8; 32]);
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), issuer.public());
+        let verifier = TokenVerifier::new(keys, 60, Some("ap-east".into()));
+        let now = 1_766_900_000;
+        let banned_id = id(1);
+        let ok_id = id(2);
+
+        let token_for = |ep: EndpointId, iat: u64, exp: u64| {
+            issue_token(
+                &TokenClaims {
+                    v: 1,
+                    kid: "k1".into(),
+                    endpoint_id: ep.to_string(),
+                    tier: "pro".into(),
+                    iat,
+                    exp,
+                    jti: "j1".into(),
+                    regions: vec!["ap-east".into()],
+                    bps: None,
+                    burst: None,
+                },
+                &issuer,
+            )
+            .unwrap()
+        };
+
+        let mut rules = Rules {
+            default_tier: None,
+            ..Rules::default()
+        };
+        rules.banned.insert(banned_id, "abuse".into());
+
+        // Even with a fresh, validly signed token, a banned device is denied.
+        let valid_banned = token_for(banned_id, now - 10, now + 300);
+        assert!(matches!(
+            rules.decide_with_token(&banned_id, Some(&valid_banned), Some(&verifier), now),
+            Decision::Banned
+        ));
+
+        // An unbanned device with a valid token is allowed with the token tier.
+        let valid_ok = token_for(ok_id, now - 10, now + 300);
+        assert!(matches!(
+            rules.decide_with_token(&ok_id, Some(&valid_ok), Some(&verifier), now),
+            Decision::Allow(tier) if tier == "pro"
+        ));
+
+        // An expired token is rejected even if default_tier would otherwise allow.
+        rules.default_tier = Some("standard".into());
+        let expired_ok = token_for(ok_id, now - 180, now - 120);
+        assert!(matches!(
+            rules.decide_with_token(&ok_id, Some(&expired_ok), Some(&verifier), now),
+            Decision::TokenDenied(TokenError::Expired)
+        ));
+    }
+
+    #[test]
+    fn set_rules_preserves_unexpired_token_sessions_unless_banned() {
+        let now = unix_now();
+        let token_peer = id(1);
+        let ent_peer = id(2);
+        let gate = Gate::new(Rules {
+            default_tier: Some("standard".into()),
+            ..Rules::default()
+        });
+        gate.record_connect(
+            token_peer,
+            ConnId::Test(1),
+            "pro".into(),
+            ConnAuth::Token { exp: now + 300 },
+        );
+        gate.record_connect(
+            ent_peer,
+            ConnId::Test(2),
+            "standard".into(),
+            ConnAuth::Entitlement,
+        );
+
+        // Tightening default_tier to None kicks ent_peer but preserves token_peer.
+        let kicked = gate.set_rules(Rules::default());
+        assert_eq!(kicked, vec![ent_peer]);
+        assert!(gate.is_peer_admitted(&token_peer, Some(now + 300)));
+        assert!(!gate.is_peer_admitted(&ent_peer, None));
+        gate.record_disconnect(ent_peer, ConnId::Test(2));
+
+        // Banning token_peer kicks it immediately despite its unexpired token.
+        let mut ban_rules = Rules::default();
+        ban_rules.banned.insert(token_peer, "abuse".into());
+        let kicked = gate.set_rules(ban_rules);
+        assert_eq!(kicked, vec![token_peer]);
+        assert!(!gate.is_peer_admitted(&token_peer, Some(now + 300)));
     }
 
     #[test]
@@ -463,16 +759,16 @@ mod tests {
         let b = id(2);
 
         // Two distinct connections for the same device count as 1 device, 2 live conns.
-        gate.record_connect(a, ConnId::Test(1), "standard".into());
-        gate.record_connect(a, ConnId::Test(1), "standard".into()); // duplicate conn id
-        gate.record_connect(a, ConnId::Test(2), "pro".into()); // tier switch to other
+        gate.record_connect(a, ConnId::Test(1), "standard".into(), ConnAuth::Entitlement);
+        gate.record_connect(a, ConnId::Test(1), "standard".into(), ConnAuth::Entitlement); // duplicate conn id
+        gate.record_connect(a, ConnId::Test(2), "pro".into(), ConnAuth::Entitlement); // tier switch to other
         assert_eq!(gate.connected(), 1);
         assert_eq!(gate.active_connections(), 2);
         assert_eq!(gate.connected_standard(), 0);
         assert_eq!(gate.connected_other(), 1);
 
         // Second device in standard tier.
-        gate.record_connect(b, ConnId::Test(3), "standard".into());
+        gate.record_connect(b, ConnId::Test(3), "standard".into(), ConnAuth::Entitlement);
         assert_eq!(gate.connected(), 2);
         assert_eq!(gate.active_connections(), 3);
         assert_eq!(gate.connected_standard(), 1);
