@@ -2,10 +2,13 @@
 //! looked up in the bans, then the entitlements.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     path::Path,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -13,6 +16,9 @@ use iroh_base::EndpointId;
 use iroh_metrics::{Counter, Gauge, MetricsGroup};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use serde::{Deserialize, Serialize};
+
+/// The built-in tier name tracked separately in Prometheus gauges.
+pub const STANDARD_TIER: &str = "standard";
 
 /// What decides admission, swapped whole on every reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,14 +109,22 @@ pub struct GateMetrics {
     pub denied_banned: Counter,
     /// Connections refused: no entitlement.
     pub denied_unentitled: Counter,
+    /// Connections refused: relay is draining for shutdown.
+    pub denied_draining: Counter,
+    /// Tracked connections closed.
+    pub disconnected: Counter,
     /// Connections dropped by a reload (a ban, an entitlement gone).
     pub kicked: Counter,
     /// Devices connected now.
     pub connected: Gauge,
+    /// Live connections now (a device may briefly hold more than one).
+    pub active_connections: Gauge,
     /// Devices connected now in the standard tier.
     pub connected_standard: Gauge,
     /// Devices connected now in another tier.
     pub connected_other: Gauge,
+    /// 1 while the relay is draining for shutdown, 0 otherwise.
+    pub draining: Gauge,
     /// Rules reloaded.
     pub reloads: Counter,
     /// Reloads that failed (the rules before them stand).
@@ -128,6 +142,15 @@ struct GateInner {
     rules: RwLock<Rules>,
     /// Who is connected now, and in which tier.
     connected: RwLock<HashMap<EndpointId, Connected>>,
+    /// Lock-free O(1) counters maintained alongside `connected` to avoid
+    /// scanning the entire map under the write lock on every connect/disconnect.
+    connected_total: AtomicUsize,
+    connected_standard: AtomicUsize,
+    connected_other: AtomicUsize,
+    active_connections: AtomicUsize,
+    /// Set during graceful shutdown so new connections fail fast and shift to
+    /// another relay.
+    draining: AtomicBool,
     metrics: Arc<GateMetrics>,
 }
 
@@ -142,6 +165,11 @@ impl Gate {
         Self(Arc::new(GateInner {
             rules: RwLock::new(rules),
             connected: RwLock::new(HashMap::new()),
+            connected_total: AtomicUsize::new(0),
+            connected_standard: AtomicUsize::new(0),
+            connected_other: AtomicUsize::new(0),
+            active_connections: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
             metrics: Arc::default(),
         }))
     }
@@ -156,6 +184,19 @@ impl Gate {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Marks the relay as draining (or normal again). While draining, new
+    /// connections are refused with `"draining"` and the `baocode_relay_draining`
+    /// gauge reads `1`.
+    pub fn set_draining(&self, draining: bool) {
+        self.0.draining.store(draining, Ordering::Release);
+        self.0.metrics.draining.set(i64::from(draining));
+    }
+
+    /// Whether the relay is currently draining for shutdown.
+    pub fn is_draining(&self) -> bool {
+        self.0.draining.load(Ordering::Acquire)
     }
 
     /// Puts [rules] in force; answers the connected devices they no longer
@@ -179,40 +220,111 @@ impl Gate {
         out
     }
 
+    /// Number of unique connected devices (lock-free).
     pub fn connected(&self) -> usize {
-        self.0
-            .connected
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.0.connected_total.load(Ordering::Relaxed)
     }
 
-    fn count(&self, connected: &HashMap<EndpointId, Connected>) {
-        let standard = connected.values().filter(|c| c.tier == "standard").count();
-        let metrics = &self.0.metrics;
-        metrics.connected.set(connected.len() as i64);
-        metrics.connected_standard.set(standard as i64);
-        metrics
-            .connected_other
-            .set((connected.len() - standard) as i64);
+    /// Number of unique connected devices in the standard tier (lock-free).
+    pub fn connected_standard(&self) -> usize {
+        self.0.connected_standard.load(Ordering::Relaxed)
+    }
+
+    /// Number of unique connected devices in non-standard tiers (lock-free).
+    pub fn connected_other(&self) -> usize {
+        self.0.connected_other.load(Ordering::Relaxed)
+    }
+
+    /// Total live connections across all devices (lock-free).
+    pub fn active_connections(&self) -> usize {
+        self.0.active_connections.load(Ordering::Relaxed)
+    }
+
+    fn inc_tier(&self, tier: &str) {
+        if tier == STANDARD_TIER {
+            self.0.connected_standard.fetch_add(1, Ordering::Relaxed);
+            self.0.metrics.connected_standard.inc();
+        } else {
+            self.0.connected_other.fetch_add(1, Ordering::Relaxed);
+            self.0.metrics.connected_other.inc();
+        }
+    }
+
+    fn dec_tier(&self, tier: &str) {
+        if tier == STANDARD_TIER {
+            self.0.connected_standard.fetch_sub(1, Ordering::Relaxed);
+            self.0.metrics.connected_standard.dec();
+        } else {
+            self.0.connected_other.fetch_sub(1, Ordering::Relaxed);
+            self.0.metrics.connected_other.dec();
+        }
+    }
+
+    fn record_connect(&self, id: EndpointId, connection_id: ConnectionId, tier: String) {
+        let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
+        match connected.entry(id) {
+            Entry::Vacant(slot) => {
+                self.inc_tier(&tier);
+                self.0.connected_total.fetch_add(1, Ordering::Relaxed);
+                self.0.metrics.connected.inc();
+                self.0.active_connections.fetch_add(1, Ordering::Relaxed);
+                self.0.metrics.active_connections.inc();
+                slot.insert(Connected {
+                    tier,
+                    connections: vec![connection_id],
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                if (entry.tier == STANDARD_TIER) != (tier == STANDARD_TIER) {
+                    self.dec_tier(&entry.tier);
+                    self.inc_tier(&tier);
+                }
+                entry.tier = tier;
+                if !entry.connections.contains(&connection_id) {
+                    entry.connections.push(connection_id);
+                    self.0.active_connections.fetch_add(1, Ordering::Relaxed);
+                    self.0.metrics.active_connections.inc();
+                }
+            }
+        }
+    }
+
+    fn record_disconnect(&self, id: EndpointId, connection: ConnectionId) {
+        let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = connected.get_mut(&id) {
+            let before = entry.connections.len();
+            entry.connections.retain(|c| *c != connection);
+            if entry.connections.len() < before {
+                self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+                self.0.metrics.active_connections.dec();
+                self.0.metrics.disconnected.inc();
+            }
+            if entry.connections.is_empty()
+                && let Some(removed) = connected.remove(&id)
+            {
+                self.dec_tier(&removed.tier);
+                self.0.connected_total.fetch_sub(1, Ordering::Relaxed);
+                self.0.metrics.connected.dec();
+            }
+        }
     }
 }
 
 impl AccessControl for Gate {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
+        if self.is_draining() {
+            self.0.metrics.denied_draining.inc();
+            return Access::Deny {
+                reason: Some("draining".into()),
+            };
+        }
         let id = request.endpoint_id();
         let rules = self.0.rules.read().unwrap_or_else(|e| e.into_inner());
         match rules.decide(&id) {
             Decision::Allow(tier) => {
                 self.0.metrics.admitted.inc();
-                let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
-                let entry = connected.entry(id).or_insert_with(|| Connected {
-                    tier: tier.clone(),
-                    connections: Vec::new(),
-                });
-                entry.tier = tier;
-                entry.connections.push(request.connection_id());
-                self.count(&connected);
+                self.record_connect(id, request.connection_id(), tier);
                 Access::Allow
             }
             Decision::Banned => {
@@ -231,14 +343,7 @@ impl AccessControl for Gate {
     }
 
     fn on_disconnect(&self, id: EndpointId, connection: ConnectionId) {
-        let mut connected = self.0.connected.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = connected.get_mut(&id) {
-            entry.connections.retain(|c| *c != connection);
-            if entry.connections.is_empty() {
-                connected.remove(&id);
-            }
-        }
-        self.count(&connected);
+        self.record_disconnect(id, connection);
     }
 }
 
@@ -290,9 +395,57 @@ mod tests {
                 connections: vec![],
             },
         );
+        gate.inc_tier(STANDARD_TIER);
+        gate.0.connected_total.fetch_add(1, Ordering::Relaxed);
+        gate.0.metrics.connected.inc();
+        assert_eq!(gate.connected(), 1);
+        assert_eq!(gate.connected_standard(), 1);
+
         let mut rules = gate.rules();
         rules.banned.insert(id(1), String::new());
         assert_eq!(gate.set_rules(rules), vec![id(1)]);
         assert_eq!(gate.metrics().kicked.get(), 1);
+    }
+
+    #[test]
+    fn atomic_tier_counters_track_transitions() {
+        let gate = Gate::new(Rules::default());
+        assert_eq!(gate.connected(), 0);
+        assert_eq!(gate.connected_standard(), 0);
+        assert_eq!(gate.connected_other(), 0);
+        assert_eq!(gate.active_connections(), 0);
+
+        gate.inc_tier("standard");
+        gate.inc_tier("pro");
+        gate.inc_tier("enterprise");
+        assert_eq!(gate.connected_standard(), 1);
+        assert_eq!(gate.connected_other(), 2);
+        assert_eq!(gate.metrics().connected_standard.get(), 1);
+        assert_eq!(gate.metrics().connected_other.get(), 2);
+
+        gate.dec_tier("standard");
+        gate.dec_tier("pro");
+        assert_eq!(gate.connected_standard(), 0);
+        assert_eq!(gate.connected_other(), 1);
+        assert_eq!(gate.metrics().connected_standard.get(), 0);
+        assert_eq!(gate.metrics().connected_other.get(), 1);
+    }
+
+    #[test]
+    fn draining_flag_updates_state_and_gauge() {
+        let gate = Gate::new(Rules {
+            default_tier: Some("standard".into()),
+            ..Rules::default()
+        });
+        assert!(!gate.is_draining());
+        assert_eq!(gate.metrics().draining.get(), 0);
+
+        gate.set_draining(true);
+        assert!(gate.is_draining());
+        assert_eq!(gate.metrics().draining.get(), 1);
+
+        gate.set_draining(false);
+        assert!(!gate.is_draining());
+        assert_eq!(gate.metrics().draining.get(), 0);
     }
 }

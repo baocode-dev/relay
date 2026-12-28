@@ -30,6 +30,7 @@ pub struct Relay {
     server: Server,
     gate: Gate,
     loader: Arc<Loader>,
+    drain_grace: Duration,
     _tasks: Vec<Task>,
     _metrics: Option<iroh_metrics::service::MetricsServer>,
 }
@@ -94,11 +95,7 @@ impl Relay {
             None
         };
 
-        for (tier, limits) in &config.tiers {
-            if *limits != config.limits {
-                tracing::warn!("tier {tier}: own limits not enforced yet, [limits] applies");
-            }
-        }
+        warn_unenforced_tiers(&config);
 
         let mut tasks = vec![Task(tokio::spawn(reload_loop(
             loader.clone(),
@@ -110,16 +107,19 @@ impl Relay {
         if loader.files.entitlements_url.is_some() {
             tasks.push(Task(tokio::spawn(fetch_loop(loader.clone(), gate.clone()))));
         }
+        let drain_grace = Duration::from_secs(config.shutdown_drain_secs);
         tracing::info!(
             http = ?server.http_addr(),
             https = ?server.https_addr(),
             quic = ?server.quic_addr(),
+            drain_secs = config.shutdown_drain_secs,
             "relay up"
         );
         Ok(Self {
             server,
             gate,
             loader,
+            drain_grace,
             _tasks: tasks,
             _metrics: metrics,
         })
@@ -162,14 +162,83 @@ impl Relay {
         self.loader.fetch().await
     }
 
+    /// Configured drain grace period before closing sockets on shutdown.
+    pub fn drain_grace(&self) -> Duration {
+        self.drain_grace
+    }
+
+    /// Marks the relay as draining so new connections are refused with
+    /// `"draining"` and `baocode_relay_draining` flips to `1`.
+    pub fn begin_drain(&self) {
+        if !self.gate.is_draining() {
+            self.gate.set_draining(true);
+            tracing::info!(
+                connected = self.gate.connected(),
+                active_connections = self.gate.active_connections(),
+                "relay draining: refusing new connections"
+            );
+        }
+    }
+
     /// Runs until the server stops on its own.
     pub async fn join(&mut self) {
         let _ = self.server.join().await;
     }
 
+    /// Marks draining and stops the server immediately.
+    ///
+    /// Note: `iroh-relay 1.4.1` does not expose an API to broadcast
+    /// `RelayToClientMsg::Restarting` or customize `/healthz`; those are
+    /// tracked for the M3 patch (see `docs/relay-evolution-v3.md`).
     pub async fn shutdown(self) {
+        self.begin_drain();
         drop(self._tasks);
         let _ = self.server.shutdown().await;
+    }
+
+    /// Enters draining mode and waits up to [grace] for connected devices to
+    /// leave (stopping early when none remain or [abort] resolves) before
+    /// shutting down the server.
+    pub async fn drain_and_shutdown<F>(self, grace: Duration, abort: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        self.begin_drain();
+        if !grace.is_zero() && self.gate.connected() > 0 {
+            let deadline = tokio::time::Instant::now() + grace;
+            tokio::pin!(abort);
+            loop {
+                if self.gate.connected() == 0 {
+                    tracing::info!("drain complete: all devices disconnected");
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    tracing::info!(
+                        connected = self.gate.connected(),
+                        active_connections = self.gate.active_connections(),
+                        "drain grace elapsed; closing remaining connections"
+                    );
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut abort => {
+                        tracing::info!("second signal received; aborting drain grace");
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100).min(deadline - now)) => {}
+                }
+            }
+        }
+        drop(self._tasks);
+        let _ = self.server.shutdown().await;
+    }
+}
+
+fn warn_unenforced_tiers(config: &Config) {
+    for tier in config.unenforced_tiers() {
+        tracing::warn!("tier {tier}: own limits not enforced yet, [limits] applies");
     }
 }
 
@@ -352,6 +421,7 @@ async fn reload_loop(
                         limits.bytes_per_second,
                         limits.burst_bytes
                     );
+                    warn_unenforced_tiers(&config);
                 }
                 Ok(_) => {}
                 Err(e) => error = format!("{e:#}"),

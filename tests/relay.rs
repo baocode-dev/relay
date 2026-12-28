@@ -384,6 +384,51 @@ async fn over_tls_with_metrics_as_deployed() {
     assert!(text.contains("relayserver_bytes_recv"), "{text}");
     // No device ids in there.
     assert!(!text.contains(&key(1).public().to_string()));
+    assert!(text.contains("baocode_relay_active_connections"), "{text}");
+    assert!(text.contains("baocode_relay_draining 0"), "{text}");
+    assert!(text.contains("baocode_relay_disconnected_total"), "{text}");
+}
+
+#[tokio::test]
+async fn draining_refuses_new_devices_and_tracks_disconnects() {
+    let (relay, url) = relay(AccessFiles::default(), unlimited()).await;
+    let relays = [url];
+    let server = endpoint(key(1), &relays).await;
+    timeout(Duration::from_secs(10), server.online())
+        .await
+        .unwrap();
+    wait_for("server connected", || relay.gate().connected() == 1).await;
+    assert_eq!(relay.gate().connected_standard(), 1);
+    assert_eq!(relay.gate().active_connections(), 1);
+
+    relay.begin_drain();
+    assert!(relay.gate().is_draining());
+    assert_eq!(relay.gate().metrics().draining.get(), 1);
+
+    // New device is turned away with "draining".
+    let late = endpoint(key(2), &relays).await;
+    let status = late.home_relay_status();
+    wait_for("the draining denial to reach the new client", || {
+        use iroh::Watcher;
+        status
+            .clone()
+            .get()
+            .iter()
+            .any(|s| s.auth_denied_reason() == Some("draining"))
+    })
+    .await;
+    assert!(relay.gate().metrics().denied_draining.get() >= 1);
+    assert_eq!(relay.gate().connected(), 1);
+
+    // Closing the existing device drops lock-free counters to zero.
+    server.close().await;
+    wait_for("server disconnected", || relay.gate().connected() == 0).await;
+    assert_eq!(relay.gate().connected_standard(), 0);
+    assert_eq!(relay.gate().connected_other(), 0);
+    assert_eq!(relay.gate().active_connections(), 0);
+    assert!(relay.gate().metrics().disconnected.get() >= 1);
+    drop(late);
+    relay.shutdown().await;
 }
 
 #[tokio::test]

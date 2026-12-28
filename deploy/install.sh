@@ -42,10 +42,18 @@ else
 fi
 [[ -f /etc/baocode-relay/banned.txt ]] || install -m 0644 "$HERE/banned.txt" /etc/baocode-relay/banned.txt
 
-echo "== kernel buffers for QUIC"
+echo "== kernel buffers for QUIC and TCP weak-network tuning"
+modprobe tcp_bbr 2>/dev/null || true
 cat > /etc/sysctl.d/90-baocode-relay.conf <<'EOF'
+# QUIC UDP socket buffer limits
 net.core.rmem_max = 7500000
 net.core.wmem_max = 7500000
+# TCP weak-network tuning for relayed WebSocket connections (FQ + BBR,
+# avoid cwnd reset after idle, keep send buffer small for low tail latency)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 131072
 EOF
 sysctl -q --system || true
 

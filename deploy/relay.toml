@@ -32,17 +32,29 @@ dir = "/var/lib/baocode-relay/certs"
 # cert = "/etc/baocode-relay/cert.pem"
 # key = "/etc/baocode-relay/key.pem"
 
+# Seconds to keep draining (refusing new connections while letting connected
+# devices finish or migrate away) after SIGTERM before closing the server.
+# Note: active Restarting frame broadcast requires the planned M3 iroh-relay
+# patch; see docs/operations.md and docs/relay-evolution-v3.md.
+shutdown_drain_secs = 5
+
 # What each connection may send the relay. A device has one connection
 # per relay and talks to one other, so this holds both directions.
+# For Linux kernel BBR/FQ sysctl tuning, see deploy/install.sh and
+# docs/operations.md.
 [limits]
 bytes_per_second = 4194304   # 4 MiB/s
 burst_bytes = 16777216       # 16 MiB
 
-# Reserved for paid tiers: not enforced one by one yet ([limits] applies
-# to everyone); see docs/operations.md.
+# Reserved for per-tier rate limits. Parsed and validated at startup, but not
+# enforced individually yet because iroh-relay 1.4.1 applies a single global
+# rate limiter (see docs/operations.md and docs/relay-evolution-v3.md).
 # [tiers.standard]
 # bytes_per_second = 4194304
 # burst_bytes = 16777216
+# [tiers.pro]
+# bytes_per_second = 16777216
+# burst_bytes = 33554432
 
 [access]
 # Everyone not listed gets this tier; "" admits only the entitled.

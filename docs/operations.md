@@ -91,6 +91,9 @@
 | `denied_banned_total` / `denied_unentitled_total` | 拒绝的连接数（被封 / 没有权益） |
 | `kicked_total` | 规则变化后踢掉的设备数 |
 | `connected` / `connected_standard` / `connected_other` | 当前在线设备数（总数 / 按档位） |
+| `active_connections` | Live WebSocket connections (may briefly exceed unique device count during reconnect) |
+| `disconnected_total` | Tracked connections closed |
+| `draining` / `denied_draining_total` | `1` while draining on shutdown / connections refused due to draining |
 | `reloads_total` / `reload_errors_total` / `fetch_errors_total` | 规则重载、出错、远端拉取失败的次数 |
 
 iroh-relay 自带的（前缀 `relayserver_`）：`bytes_sent`、`bytes_recv`、`bytes_rx_ratelimited_total`、`conns_rx_ratelimited_total`、`accepts`、`disconnects` 等。
@@ -136,3 +139,45 @@ while sleep 30; do echo "$(date +%T) $(ps -o rss=,%cpu= -C baocode-relay)"; done
 - **按档位分别限速。** iroh-relay 1.4.1 的限速对所有连接是同一个值（`RelayService::set_client_rate_limit`），没有按连接设置的接口。要做的话，需要给 iroh-relay 打一个小补丁：在 `http_server.rs` 的 `accept` 里，把 `RateLimited::from_watcher(io, self.rate_limit.subscribe(), …)` 换成按 `AccessControl` 结果选出的 watcher（各档位各一个 `watch::Sender`）。准入是在限速器创建之后进行的，所以还要让 watcher 能在准入之后更换（`RateLimited` 本身已经支持运行中换值）。配置里的 `[tiers]` 已经预留好了。
 - 出站限速：不需要单独做。设备是一对一通信的，中继发给 A 的每个字节，都是 B 发给中继、已经限过速的入站流量。
 - 连接数上限（`accept_conn_limit`）：iroh-relay 还没有实现，需要的话在防火墙上做（`iptables -m connlimit`）。
+
+## Linux Kernel Tuning (Weak Networks)
+
+`deploy/install.sh` writes `/etc/sysctl.d/90-baocode-relay.conf` with both QUIC UDP buffer sizes and TCP tuning for WebSocket relay connections under lossy/high-RTT mobile links:
+
+| sysctl | Value | Why |
+|---|---|---|
+| `net.core.rmem_max` / `wmem_max` | `7500000` | Allows QUIC/UDP address discovery buffers to grow without drops |
+| `net.core.default_qdisc` | `fq` | Fair queueing required for BBR pacing |
+| `net.ipv4.tcp_congestion_control` | `bbr` | Sustains throughput under packet loss and high RTT compared to CUBIC |
+| `net.ipv4.tcp_slow_start_after_idle` | `0` | Prevents idle long-lived WebSocket connections from collapsing `cwnd` back to initial window |
+| `net.ipv4.tcp_notsent_lowat` | `131072` | Caps unsent kernel TCP buffer per socket (128 KiB) to reduce head-of-line tail latency |
+
+`install.sh` attempts `modprobe tcp_bbr` before applying `sysctl --system` so minimal VPS kernels load BBR when available. For Docker deployments, apply these sysctls on the host machine (containers cannot change host-wide networking sysctls).
+
+## Graceful Drain on `SIGTERM`
+
+On `SIGTERM` (or `SIGINT`), `baocode-relay`:
+
+1. Sets the lock-free draining flag (`baocode_relay_draining = 1`) and refuses new connections with reason `"draining"` (`baocode_relay_denied_draining_total`).
+2. Waits up to `shutdown_drain_secs` (default `0` in code, `5` in `deploy/relay.toml`) for connected devices to leave, exiting early when `connected == 0` or a second signal arrives.
+3. Stops background reload/fetch tasks and shuts down `iroh-relay`.
+
+Note: `iroh-relay 1.4.1` does not expose an API to broadcast `RelayToClientMsg::Restarting` or override `/healthz` with a draining status code; those patches and the full M3 roadmap (multi-region signed directory, stateless Bearer tokens, `/v1/rendezvous` AEAD mailbox, RFC 9298 MASQUE UDP-over-QUIC relay) are documented in [relay-evolution-v3.md](relay-evolution-v3.md).
+
+## Weak-Network Benchmark (`tests/netbench/run.sh`)
+
+To measure relayed throughput and latency under a realistic weak-network profile (500 ms RTT ± 80 ms jitter, 2% packet loss, 1 Mbps `tbf` rate cap) on Linux as root:
+
+```sh
+sudo tests/netbench/run.sh
+# Optional A/B baseline + custom parameters:
+NETBENCH_BASELINE=1 NETBENCH_PAIRS=4 NETBENCH_MINUTES=2 sudo tests/netbench/run.sh
+```
+
+On macOS or non-root environments without `ip netns` / `tc`, the script prints a clear skip reason and exits `0`. Run it inside a privileged Linux container to reproduce CI conditions:
+
+```sh
+docker run --rm --privileged -v "$PWD":/src -w /src rust:1-bookworm bash -c \
+  'apt-get update -qq && apt-get install -y -qq iproute2 iptables conntrack openssl curl >/dev/null &&
+   update-alternatives --set iptables /usr/sbin/iptables-legacy; bash tests/netbench/run.sh'
+```
