@@ -42,12 +42,37 @@ else
 fi
 [[ -f /etc/baocode-relay/banned.txt ]] || install -m 0644 "$HERE/banned.txt" /etc/baocode-relay/banned.txt
 
-echo "== kernel buffers for QUIC"
+echo "== kernel buffers for QUIC and TCP weak-network tuning"
+modprobe tcp_bbr 2>/dev/null || true
 cat > /etc/sysctl.d/90-baocode-relay.conf <<'EOF'
+# QUIC UDP socket buffer limits
 net.core.rmem_max = 7500000
 net.core.wmem_max = 7500000
+# TCP weak-network tuning for relayed WebSocket connections: avoid cwnd reset
+# after idle and keep unsent kernel buffer small for lower tail latency.
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 131072
 EOF
-sysctl -q --system || true
+
+if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]] &&
+   grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+  echo "tcp_bbr" > /etc/modules-load.d/baocode-relay.conf
+  cat >> /etc/sysctl.d/90-baocode-relay.conf <<'EOF'
+# Fair queueing required for BBR pacing
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+else
+  rm -f /etc/modules-load.d/baocode-relay.conf
+  echo "warning: kernel does not expose tcp_bbr; skipping fq/bbr sysctls to avoid breaking systemd-sysctl" >&2
+fi
+
+if ! sysctl -p /etc/sysctl.d/90-baocode-relay.conf; then
+  echo "warning: failed to apply some entries in /etc/sysctl.d/90-baocode-relay.conf" >&2
+fi
+active_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
+active_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
+echo "active tcp_congestion_control=$active_cc default_qdisc=$active_qdisc"
 
 echo "== firewall"
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then

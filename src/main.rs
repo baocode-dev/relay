@@ -37,12 +37,15 @@ async fn main() -> Result<()> {
     };
     let path = if cli.dev { None } else { cli.config.clone() };
     let mut relay = Relay::spawn(config, path).await?;
+    let drain_grace = relay.drain_grace();
     tokio::select! {
         biased;
         _ = shutdown_signal() => tracing::info!("stopping"),
         _ = relay.join() => bail!("the relay stopped on its own"),
     }
-    relay.shutdown().await;
+    relay
+        .drain_and_shutdown(drain_grace, shutdown_signal())
+        .await;
     Ok(())
 }
 

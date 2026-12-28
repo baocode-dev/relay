@@ -3,7 +3,9 @@
 //! sending small messages back and forth all the time, a bigger transfer
 //! now and then, and connecting again every so often.
 //!
-//!   soak <relay-url> [pairs] [minutes]       (20 pairs, 10 minutes)
+//!   soak <relay-url> [pairs] [minutes] [ca.pem]   (20 pairs, 10 minutes)
+//!
+//! If `[ca.pem]` is omitted, `BAOCODE_RELAY_CA` is checked for a custom root CA.
 //!
 //! Every 30 s it prints what went through and what failed; at the end, the
 //! totals. Watch the relay's memory and CPU beside it (docs/operations.md,
@@ -19,6 +21,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, TransportAddr, endpoint::presets};
+use iroh_relay::tls::CaTlsConfig;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 const ALPN: &[u8] = b"baocode/soak/1";
 
@@ -49,11 +53,25 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(relay) = args.first() else {
-        bail!("soak <relay-url> [pairs] [minutes]");
+        bail!("soak <relay-url> [pairs] [minutes] [ca.pem]");
     };
     let relay: RelayUrl = relay.parse()?;
     let pairs: usize = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(20);
     let minutes: u64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(10);
+    let ca = args
+        .get(3)
+        .cloned()
+        .or_else(|| std::env::var("BAOCODE_RELAY_CA").ok())
+        .filter(|s| !s.is_empty());
+    let roots = ca
+        .as_deref()
+        .map(|path| {
+            CertificateDer::pem_file_iter(path)
+                .with_context(|| format!("reading CA file {path}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("parsing CA file {path}"))
+        })
+        .transpose()?;
     let counts = Arc::new(Counts::default());
     let deadline = Instant::now() + Duration::from_secs(minutes * 60);
 
@@ -61,8 +79,9 @@ async fn main() -> Result<()> {
     for n in 0..pairs {
         let relay = relay.clone();
         let counts = counts.clone();
+        let roots = roots.clone();
         tasks.push(tokio::spawn(async move {
-            if let Err(error) = pair(relay, counts.clone(), deadline).await {
+            if let Err(error) = pair(relay, roots, counts.clone(), deadline).await {
                 counts.errors.fetch_add(1, Relaxed);
                 eprintln!("pair {n}: {error:#}");
             }
@@ -101,13 +120,15 @@ fn print(counts: &Counts, elapsed: Duration) {
     );
 }
 
-async fn bind(relay: &RelayUrl) -> Result<Endpoint> {
-    let endpoint = Endpoint::builder(presets::Minimal)
+async fn bind(relay: &RelayUrl, roots: Option<&[CertificateDer<'static>]>) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
         .relay_mode(RelayMode::Custom([relay.clone()].into_iter().collect()))
-        .clear_ip_transports()
-        .bind()
-        .await?;
+        .clear_ip_transports();
+    if let Some(roots) = roots {
+        builder = builder.ca_tls_config(CaTlsConfig::custom_roots(roots.to_vec()));
+    }
+    let endpoint = builder.bind().await?;
     tokio::time::timeout(Duration::from_secs(20), endpoint.online())
         .await
         .context("relay not reached")?;
@@ -115,9 +136,14 @@ async fn bind(relay: &RelayUrl) -> Result<Endpoint> {
 }
 
 /// One desktop and one phone, until [deadline].
-async fn pair(relay: RelayUrl, counts: Arc<Counts>, deadline: Instant) -> Result<()> {
-    let desktop = bind(&relay).await?;
-    let phone = bind(&relay).await?;
+async fn pair(
+    relay: RelayUrl,
+    roots: Option<Vec<CertificateDer<'static>>>,
+    counts: Arc<Counts>,
+    deadline: Instant,
+) -> Result<()> {
+    let desktop = bind(&relay, roots.as_deref()).await?;
+    let phone = bind(&relay, roots.as_deref()).await?;
     let echo = desktop.clone();
     tokio::spawn(async move {
         while let Some(incoming) = echo.accept().await {

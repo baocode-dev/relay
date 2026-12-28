@@ -35,6 +35,10 @@ pub struct Config {
     /// not bound. `tls` (files, the proxy's certificate) is then for QUIC
     /// alone.
     pub behind_proxy: bool,
+    /// Grace period in seconds to stay in draining mode after SIGTERM
+    /// (refusing new connections while existing devices disconnect or shift
+    /// away). `0` shuts down immediately after marking draining.
+    pub shutdown_drain_secs: u64,
 }
 
 impl Default for Config {
@@ -49,6 +53,7 @@ impl Default for Config {
             quic: true,
             metrics: true,
             behind_proxy: false,
+            shutdown_drain_secs: 0,
         }
     }
 }
@@ -117,6 +122,13 @@ impl Default for Limits {
 }
 
 impl Limits {
+    pub fn check(self) -> Result<()> {
+        if self.bytes_per_second == 0 && self.burst_bytes != 0 {
+            bail!("burst_bytes needs bytes_per_second");
+        }
+        Ok(())
+    }
+
     pub fn rate_limit(self) -> Option<ClientRateLimit> {
         let mut limit = ClientRateLimit::new(NonZeroU32::new(self.bytes_per_second)?);
         limit.max_burst_bytes = NonZeroU32::new(self.burst_bytes);
@@ -186,6 +198,30 @@ impl Config {
         }
     }
 
+    /// Effective [Limits] for [tier], falling back to the global `[limits]`
+    /// when no tier-specific override is configured.
+    ///
+    /// Note: per-tier enforcement requires the planned M3 `iroh-relay` patch
+    /// (see `docs/relay-evolution-v3.md`). Until then, callers enforcing limits
+    /// against `iroh-relay 1.4.1` apply `self.limits` globally.
+    pub fn limits_for_tier(&self, tier: &str) -> Limits {
+        self.tiers.get(tier).copied().unwrap_or(self.limits)
+    }
+
+    /// Converted [ClientRateLimit] for [tier], falling back to `[limits]`.
+    pub fn rate_limit_for_tier(&self, tier: &str) -> Option<ClientRateLimit> {
+        self.limits_for_tier(tier).rate_limit()
+    }
+
+    /// Returns tier names whose configured limits differ from global `[limits]`.
+    pub fn unenforced_tiers(&self) -> Vec<&str> {
+        self.tiers
+            .iter()
+            .filter(|(_, limits)| **limits != self.limits)
+            .map(|(tier, _)| tier.as_str())
+            .collect()
+    }
+
     fn check(&self) -> Result<()> {
         if self.quic && self.tls.is_none() {
             bail!("quic needs tls");
@@ -198,8 +234,14 @@ impl Config {
         if self.behind_proxy && matches!(self.tls, Some(Tls::Letsencrypt { .. })) {
             bail!("behind_proxy: the proxy gets the certificate; give it to the relay as files");
         }
-        if self.limits.bytes_per_second == 0 && self.limits.burst_bytes != 0 {
-            bail!("burst_bytes needs bytes_per_second");
+        self.limits.check().context("in [limits]")?;
+        for (tier, limits) in &self.tiers {
+            if tier.trim().is_empty() {
+                bail!("tier name cannot be empty");
+            }
+            limits
+                .check()
+                .with_context(|| format!("in [tiers.{tier}]"))?;
         }
         Ok(())
     }
@@ -263,5 +305,69 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            Config::parse("quic = false\n[limits]\nbytes_per_second = 0\nburst_bytes = 100")
+                .unwrap_err()
+                .to_string()
+                .contains("[limits]")
+        );
+        assert!(
+            Config::parse("quic = false\n[tiers.pro]\nbytes_per_second = 0\nburst_bytes = 100")
+                .unwrap_err()
+                .to_string()
+                .contains("[tiers.pro]")
+        );
+        assert!(
+            Config::parse("quic = false\n[tiers.\"\"]\nbytes_per_second = 1000")
+                .unwrap_err()
+                .to_string()
+                .contains("tier name")
+        );
+    }
+
+    #[test]
+    fn tiers_lookup_and_fallback() {
+        let config = Config::parse(
+            r#"
+            quic = false
+            shutdown_drain_secs = 5
+            [limits]
+            bytes_per_second = 1000
+            burst_bytes = 2000
+            [tiers.standard]
+            bytes_per_second = 1000
+            burst_bytes = 2000
+            [tiers.pro]
+            bytes_per_second = 8000
+            burst_bytes = 16000
+            [tiers.unlimited]
+            bytes_per_second = 0
+            burst_bytes = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.shutdown_drain_secs, 5);
+        assert_eq!(config.limits_for_tier("pro").bytes_per_second, 8000);
+        assert_eq!(
+            config
+                .rate_limit_for_tier("pro")
+                .unwrap()
+                .bytes_per_second
+                .get(),
+            8000
+        );
+        assert_eq!(
+            config
+                .rate_limit_for_tier("pro")
+                .unwrap()
+                .max_burst_bytes
+                .unwrap()
+                .get(),
+            16000
+        );
+        assert!(config.rate_limit_for_tier("unlimited").is_none());
+        // Unknown tier falls back to global [limits].
+        assert_eq!(config.limits_for_tier("unknown"), config.limits);
+        assert_eq!(config.unenforced_tiers(), vec!["pro", "unlimited"]);
     }
 }
